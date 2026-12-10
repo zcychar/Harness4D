@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="540" viewBox="0 0 1280 540" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica Neue,Arial,sans-serif">
+  <title>Harness4D and Meta-Harness Two-Pillar Architecture</title>
+  <defs>
+    <marker id="arrow-blue" orient="auto" markerWidth="8" markerHeight="8" refX="7" refY="4">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#1d5da0"/>
+    </marker>
+    <marker id="arrow-teal" orient="auto" markerWidth="8" markerHeight="8" refX="7" refY="4">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#0f766e"/>
+    </marker>
+    <marker id="arrow-slate" orient="auto" markerWidth="8" markerHeight="8" refX="7" refY="4">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <rect width="1280" height="540" rx="14" fill="#ffffff"/>
+
+  <!-- Pillar 1: harness/ -->
+  <rect x="24" y="24" width="1232" height="222" rx="12" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.5"/>
+  <text x="50" y="60" fill="#1d5da0" font-size="21" font-weight="700">1. harness/  (harness4d) — Minimal General-Purpose 4D Real2Sim Harness</text>
+  <text x="1230" y="59" fill="#475569" font-size="14" text-anchor="end">Zero category / dataset / background heuristics</text>
+
+  <rect x="50" y="88" width="212" height="96" rx="10" fill="#ffffff" stroke="#1d5da0" stroke-width="1.5"/>
+  <text x="68" y="118" fill="#1d5da0" font-size="16" font-weight="700">Monocular Video</text>
+  <text x="68" y="143" fill="#1e293b" font-size="13">N base windows</text>
+  <text x="68" y="164" fill="#1e293b" font-size="13">+ K event frames</text>
+
+  <rect x="306" y="88" width="262" height="96" rx="10" fill="#ffffff" stroke="#1d5da0" stroke-width="1.5"/>
+  <text x="324" y="118" fill="#1d5da0" font-size="16" font-weight="700">observe / track (obs4d)</text>
+  <text x="324" y="143" fill="#1e293b" font-size="13">Depth, poses &amp; adaptive masks</text>
+  <text x="324" y="164" fill="#1e293b" font-size="13">Explicit NaN occlusion ledger</text>
+
+  <rect x="612" y="88" width="258" height="96" rx="10" fill="#ffffff" stroke="#1d5da0" stroke-width="1.5"/>
+  <text x="630" y="118" fill="#1d5da0" font-size="16" font-weight="700">loop (any VLM)</text>
+  <text x="630" y="143" fill="#1e293b" font-size="13">frames · track4d · bash · check4d</text>
+  <text x="630" y="164" fill="#1e293b" font-size="13">Writes native Blender bpy</text>
+
+  <rect x="914" y="88" width="316" height="96" rx="10" fill="#ffffff" stroke="#1d5da0" stroke-width="1.5"/>
+  <text x="932" y="118" fill="#1d5da0" font-size="16" font-weight="700">check (check4d + lock)</text>
+  <text x="932" y="143" fill="#1e293b" font-size="13">Grouped BVH &amp; 6-ray containment</text>
+  <text x="932" y="164" fill="#1e293b" font-size="13">Contrast, RGB lock &amp; SHA-256 DONE</text>
+
+  <line x1="262" y1="136" x2="304" y2="136" stroke="#1d5da0" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <line x1="568" y1="136" x2="610" y2="136" stroke="#1d5da0" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <line x1="870" y1="136" x2="912" y2="136" stroke="#1d5da0" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <path d="M1072,184 L1072,222 L741,222 L741,186" fill="none" stroke="#1d5da0" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <rect x="816" y="209" width="180" height="24" rx="6" fill="#eff6ff"/>
+  <text x="906" y="226" fill="#1d5da0" font-size="13" font-weight="600" text-anchor="middle">4D overlay + repair</text>
+
+  <!-- Vertical bridge -->
+  <line x1="420" y1="294" x2="420" y2="248" stroke="#334155" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <rect x="260" y="258" width="320" height="24" rx="6" fill="#ffffff"/>
+  <text x="420" y="275" fill="#334155" font-size="13" font-weight="600" text-anchor="middle">Promote general invariants · Prune hacks</text>
+
+  <line x1="860" y1="246" x2="860" y2="292" stroke="#334155" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <rect x="720" y="258" width="280" height="24" rx="6" fill="#ffffff"/>
+  <text x="860" y="275" fill="#334155" font-size="13" font-weight="600" text-anchor="middle">Traces, receipts &amp; failure modes</text>
+
+  <!-- Pillar 2: meta-harness/ -->
+  <rect x="24" y="294" width="1232" height="222" rx="12" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1.5"/>
+  <text x="50" y="330" fill="#0f766e" font-size="21" font-weight="700">2. meta-harness/ — Prompts, Verification Tools &amp; Mini-BVB Example</text>
+  <text x="1230" y="329" fill="#475569" font-size="14" text-anchor="end">Markdown skills · 2 standalone Python scripts</text>
+
+  <rect x="50" y="358" width="252" height="96" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="68" y="388" fill="#0f766e" font-size="16" font-weight="700">SKILL.md + ONBOARDING</text>
+  <text x="68" y="413" fill="#1e293b" font-size="13">&lt;= 2 general edits per step</text>
+  <text x="68" y="434" fill="#1e293b" font-size="13">CAN / CANNOT + domain_spec</text>
+
+  <rect x="346" y="358" width="256" height="96" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="364" y="388" fill="#0f766e" font-size="16" font-weight="700">validate_candidate.py</text>
+  <text x="364" y="413" fill="#1e293b" font-size="13">Syntax &amp; symbol contracts</text>
+  <text x="364" y="434" fill="#1e293b" font-size="13">Forbidden-reference scan</text>
+
+  <rect x="646" y="358" width="268" height="96" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="664" y="388" fill="#0f766e" font-size="16" font-weight="700">gate.py (Hard Gate)</text>
+  <text x="664" y="413" fill="#1e293b" font-size="13">Non-regression veto rules</text>
+  <text x="664" y="434" fill="#1e293b" font-size="13">Paired delta &amp; bootstrap CI</text>
+
+  <rect x="958" y="358" width="272" height="96" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="1.5"/>
+  <text x="976" y="388" fill="#0f766e" font-size="16" font-weight="700">Mini-BVB -&gt; Harness4D</text>
+  <text x="976" y="413" fill="#1e293b" font-size="13">evolution_summary.jsonl</text>
+  <text x="976" y="434" fill="#1e293b" font-size="13">&lt;= 30-line reports + traces/</text>
+
+  <line x1="302" y1="406" x2="344" y2="406" stroke="#0f766e" stroke-width="2" marker-end="url(#arrow-teal)"/>
+  <line x1="602" y1="406" x2="644" y2="406" stroke="#0f766e" stroke-width="2" marker-end="url(#arrow-teal)"/>
+  <line x1="914" y1="406" x2="956" y2="406" stroke="#0f766e" stroke-width="2" marker-end="url(#arrow-teal)"/>
+  <path d="M1094,454 L1094,492 L176,492 L176,456" fill="none" stroke="#0f766e" stroke-width="2" marker-end="url(#arrow-teal)"/>
+  <rect x="468" y="479" width="334" height="24" rx="6" fill="#f0fdfa"/>
+  <text x="635" y="496" fill="#0f766e" font-size="13" font-weight="600" text-anchor="middle">Read summary + raw traces -&gt; next iteration</text>
+</svg>

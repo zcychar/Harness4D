@@ -1,0 +1,18 @@
+# Static denylist enforcing zero benchmark leakage and zero category specialization inside `harness/`.
+# Combined with UNIVERSAL_FORBIDDEN inside `meta-harness/tools/validate_candidate.py`.
+
+literals:
+  - mvoik
+  - core20
+  - drive20
+  - fruit_cut
+  - seam_roll
+  - press_axis
+  - grip_core
+  - washed_out_pale
+  - "49.1"
+
+regexes:
+  - "\\b00\\d{2}_(cut|peel|press|box|book|folder|brick|shuffle|cup|cups|orange|minion|put|pile)_"
+  - "\\b(apple|banana|pear|meatball|sausage|plasticine|minion)\\b"
+  - "(/Users/|/home/|/data/hlou|4A6000|10A6000)"

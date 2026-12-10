@@ -1,0 +1,33 @@
+# Paired non-regression gate policy for source/dev validation on MVOIK-4D.
+
+bootstrap_samples: 2000
+seed: 42
+min_gain: 0.003
+
+hard_rules:
+  - metric: violation_frame_rate
+    direction: lower
+    max_regression: 0.0
+    description: "Reject net increase in cross-entity physical violation rate."
+  - metric: solid_containment_rate
+    direction: lower
+    max_regression: 0.0
+    description: "Reject net increase in closed-solid containment rate."
+  - metric: background_abs_rgb_err
+    direction: lower
+    max_regression: 2.0
+    description: "Prevent appearance tweaks from shifting unmasked background pixels (0-255 scale)."
+  - metric: fg_silhouette_iou
+    direction: higher
+    max_regression: 0.015
+    description: "Do not drop source-view foreground silhouette IoU beyond 0.015."
+
+primary_metrics:
+  - metric: fg_silhouette_iou
+    direction: higher
+    weight: 1.4
+    scale: 1.0
+  - metric: fg_edge_f1
+    direction: higher
+    weight: 0.6
+    scale: 1.0

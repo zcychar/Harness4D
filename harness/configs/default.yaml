@@ -1,0 +1,59 @@
+# Default general-purpose Harness4D configuration.
+# Environment variables use ${VAR} or ${VAR:-default} interpolation.
+
+model:
+  name: "${HARNESS4D_MODEL:-}"
+  base_url: "${OPENAI_BASE_URL:-https://api.openai.com/v1}"
+  api_key_env: "OPENAI_API_KEY"
+  temperature: 0.2
+  max_tokens: 4096
+  max_image_side: 1152
+
+sandbox:
+  blender_bin: "${BLENDER_BIN:-blender}"
+  exec_timeout_s: 240.0
+  max_stdout_chars: 4000
+
+perception:
+  enabled: true
+  prefer_gpu: true
+  max_side: 512
+  foreground_mode: "auto"          # auto | uniform_bg | salient | motion
+  event_sampling:
+    strategy: "event_window"       # event_window | uniform
+    base_frames: 12                # Number of equal-duration window anchor frames
+    extra_frames: 4                # Number of additional high-value transition frames
+    min_frame_gap: null            # null = auto (2 when T >= 40 else 1), or integer >= 1
+    sheet_cols: 4                  # Contact-sheet columns when rendering event_sheet.jpg
+  max_frames_per_request: 32
+  enable_on_demand_track: true
+
+verification:
+  enabled: true
+  no_render: false
+  resolution_px: 360
+  max_eval_frames: 48
+  penetration_threshold_m: 0.005
+  check_solid_containment: true
+  require_opaque_rgb_world: true   # Flag scenes saved with film_transparent = True
+  audit_visual: true
+  boundary_contrast_min_dl: 5.0    # Minimum background-relative CIE |ΔL*| along silhouette
+  boundary_contrast_min_dc: 8.0    # Alternative CIE ΔC* chrominance separation
+  max_low_contrast_rate: 0.18
+  support_name_tokens:
+    - floor
+    - ground
+    - ground_plane
+    - support_plane
+    - backdrop
+    - background
+    - bg
+  enable_entity_lock: true         # Source-view 1-to-1 reprojection anti-merge gate
+  entity_lock_threshold: 0.22
+  timeout_s: 180.0
+
+loop:
+  max_turns: 12
+  cost_limit_usd: 0.0              # 0 disables client-reported dollar cap
+  require_verified_sha_for_done: true
+  prompt_template: "system.md.j2"

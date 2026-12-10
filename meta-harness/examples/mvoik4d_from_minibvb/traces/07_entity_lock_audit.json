@@ -1,0 +1,112 @@
+{
+  "description": "Anonymized source-only anti-merge entity-lock enforcement audit across 7 ablation runs.",
+  "cohort": "core-20 stratified 12-clip subset",
+  "groups": [
+    {
+      "group": "model_a_arm4",
+      "scenes": 6,
+      "checks": 14,
+      "cardinality_rejects": 1,
+      "projection_rejects": 5,
+      "transparent_film_rejects": 0,
+      "recovered_after_reject": 2,
+      "done": 5,
+      "false_passes": 0
+    },
+    {
+      "group": "model_a_arm5",
+      "scenes": 7,
+      "checks": 18,
+      "cardinality_rejects": 1,
+      "projection_rejects": 7,
+      "transparent_film_rejects": 0,
+      "recovered_after_reject": 1,
+      "done": 5,
+      "false_passes": 0
+    },
+    {
+      "group": "model_a_arm6",
+      "scenes": 7,
+      "checks": 21,
+      "cardinality_rejects": 1,
+      "projection_rejects": 9,
+      "transparent_film_rejects": 0,
+      "recovered_after_reject": 1,
+      "done": 4,
+      "false_passes": 0
+    },
+    {
+      "group": "model_a_arm7",
+      "scenes": 7,
+      "checks": 18,
+      "cardinality_rejects": 1,
+      "projection_rejects": 4,
+      "transparent_film_rejects": 0,
+      "recovered_after_reject": 3,
+      "done": 6,
+      "false_passes": 0
+    },
+    {
+      "group": "model_a_arm8",
+      "scenes": 8,
+      "checks": 19,
+      "cardinality_rejects": 1,
+      "projection_rejects": 5,
+      "transparent_film_rejects": 0,
+      "recovered_after_reject": 3,
+      "done": 7,
+      "false_passes": 0
+    },
+    {
+      "group": "model_b_arm8",
+      "scenes": 12,
+      "checks": 36,
+      "cardinality_rejects": 3,
+      "projection_rejects": 4,
+      "transparent_film_rejects": 0,
+      "recovered_after_reject": 2,
+      "done": 5,
+      "false_passes": 0
+    },
+    {
+      "group": "model_a_arm8_cluttered_bg",
+      "scenes": 12,
+      "checks": 36,
+      "cardinality_rejects": 1,
+      "projection_rejects": 2,
+      "transparent_film_rejects": 0,
+      "recovered_after_reject": 1,
+      "done": 10,
+      "false_passes": 0
+    }
+  ],
+  "sample_recovered_after_reject": [
+    {
+      "group": "model_a_arm4",
+      "scene": "0021_shuffle_2",
+      "checks": 2,
+      "cardinality_rejects": 0,
+      "projection_rejects": 1,
+      "done": true,
+      "final_valid": true
+    },
+    {
+      "group": "model_a_arm4",
+      "scene": "0051_box_open_1",
+      "checks": 3,
+      "cardinality_rejects": 1,
+      "projection_rejects": 0,
+      "done": true,
+      "final_valid": true
+    },
+    {
+      "group": "model_a_arm5",
+      "scene": "0051_box_open_1",
+      "checks": 3,
+      "cardinality_rejects": 1,
+      "projection_rejects": 1,
+      "done": true,
+      "final_valid": true
+    }
+  ]
+}

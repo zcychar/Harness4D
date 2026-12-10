@@ -1,0 +1,543 @@
+"""Host orchestrator for `check4d`: full-timeline physical, visual, and entity-lock audit."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw
+
+from .config import VerificationConfig, build_headless_blender_env, resolve_runtime_paths
+from .entity_lock import evaluate_entity_lock_from_ref
+from .foreground import SalientMaskFn, estimate_foreground_masks
+from .observe import PALETTE_RGB, read_video_rgb_frames
+from .ref4d_io import get_entity_track, list_entities
+
+
+def _rgb_to_cie_lab(rgb_u8: np.ndarray) -> np.ndarray:
+    """Convert uint8 RGB `(H, W, 3)` into CIE Lab float32 (`L*` in `[0, 100]`, `a*, b*` centered at 0)."""
+    lab_cv = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2LAB).astype(np.float32)
+    return np.stack([lab_cv[..., 0] * (100.0 / 255.0), lab_cv[..., 1] - 128.0, lab_cv[..., 2] - 128.0], axis=-1)
+
+
+def compute_visual_and_contour_audit(
+    raw_check: dict[str, Any],
+    work_dir: Path,
+    video_frames_rgb: np.ndarray | None,
+    *,
+    foreground_mode: str = "auto",
+    salient_fn: SalientMaskFn | None = None,
+    min_dl: float = 5.0,
+    min_dc: float = 8.0,
+) -> dict[str, Any]:
+    """Audit foreground silhouette IoU, scale ratio, center shift, interior ΔE76, and
+    background-relative silhouette boundary contrast (works on any background color/texture).
+    """
+    if video_frames_rgb is None or len(video_frames_rgb) == 0:
+        return {}
+    diag_frames: list[int] = raw_check.get("diagnostic_frames", [])
+    n_vid = len(video_frames_rgb)
+    f_start, f_end = raw_check.get("frame_range", [1, max(1, n_vid)])
+
+    src_fg_all = estimate_foreground_masks(video_frames_rgb, mode=foreground_mode, salient_fn=salient_fn)
+
+    ious: list[float] = []
+    area_ratios: list[float] = []
+    centroid_shifts: list[tuple[float, float]] = []
+    discernible_rates: list[float] = []
+    low_contrast_rates: list[float] = []
+    color_deltas: list[float] = []
+
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    k5 = np.ones((5, 5), dtype=np.uint8)
+
+    for df in diag_frames[:4]:
+        cam_png = work_dir / f"cam_f{df:04d}.png"
+        if not cam_png.is_file():
+            continue
+        rgba = np.asarray(Image.open(cam_png).convert("RGBA"), dtype=np.float32)
+        h, w = rgba.shape[:2]
+        ratio = float(df - f_start) / float(max(1, f_end - f_start))
+        v_idx = int(np.clip(round(ratio * (n_vid - 1)), 0, n_vid - 1))
+
+        src_rgb = cv2.resize(video_frames_rgb[v_idx], (w, h), interpolation=cv2.INTER_AREA)
+        src_fg = cv2.resize(src_fg_all[v_idx].astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+        ren_alpha = rgba[..., 3] / 255.0
+        ren_fg = ren_alpha > 0.15
+
+        src_area = int(np.sum(src_fg))
+        ren_area = int(np.sum(ren_fg))
+        if src_area >= 30:
+            inter = int(np.sum(src_fg & ren_fg))
+            union = int(np.sum(src_fg | ren_fg))
+            ious.append(float(inter) / float(max(1, union)))
+            area_ratios.append(float(ren_area) / float(src_area))
+            if ren_area >= 20:
+                sy, sx = np.where(src_fg)
+                ry, rx = np.where(ren_fg)
+                centroid_shifts.append(
+                    ((float(np.mean(rx)) - float(np.mean(sx))) / float(w), (float(np.mean(ry)) - float(np.mean(sy))) / float(h))
+                )
+
+        # Prefer the opaque scene render when available; otherwise composite onto the source frame's pixels.
+        cam_rgb_png = work_dir / f"cam_rgb_f{df:04d}.png"
+        if cam_rgb_png.is_file():
+            comp_rgb = np.asarray(Image.open(cam_rgb_png).convert("RGB").resize((w, h), Image.Resampling.BILINEAR), dtype=np.uint8)
+        else:
+            comp_rgb = np.clip(rgba[..., :3] * ren_alpha[..., None] + src_rgb.astype(np.float32) * (1.0 - ren_alpha[..., None]), 0, 255).astype(np.uint8)
+
+        lab_ren = _rgb_to_cie_lab(comp_rgb)
+        lab_fg = _rgb_to_cie_lab(np.clip(rgba[..., :3], 0, 255).astype(np.uint8))
+        lab_src = _rgb_to_cie_lab(src_rgb)
+
+        if ren_area >= 40:
+            inner_ring = (ren_fg.astype(np.uint8) - cv2.erode(ren_fg.astype(np.uint8), k3)) > 0
+            outer_ring = (cv2.dilate(ren_fg.astype(np.uint8), k5) - ren_fg.astype(np.uint8)) > 0
+            if int(np.sum(inner_ring)) >= 12 and int(np.sum(outer_ring)) >= 12:
+                out_blurred = np.stack(
+                    [
+                        cv2.GaussianBlur(
+                            np.where(ren_fg, float(np.median(lab_ren[outer_ring, ch])), lab_ren[..., ch]),
+                            (7, 7),
+                            0,
+                        )
+                        for ch in range(3)
+                    ],
+                    axis=-1,
+                )
+                dl_boundary = np.abs(lab_ren[inner_ring, 0] - out_blurred[inner_ring, 0])
+                dc_boundary = np.hypot(
+                    lab_ren[inner_ring, 1] - out_blurred[inner_ring, 1],
+                    lab_ren[inner_ring, 2] - out_blurred[inner_ring, 2],
+                )
+                discernible = (dl_boundary >= min_dl) | (dc_boundary >= min_dc)
+                discernible_rates.append(float(np.mean(discernible)))
+                low_contrast_rates.append(float(np.mean(~discernible)))
+
+            er_ren = cv2.erode(ren_fg.astype(np.uint8), k5) > 0
+            ov_int = er_ren & src_fg
+            if int(np.sum(ov_int)) >= 24:
+                delta_e = np.linalg.norm(lab_fg[ov_int] - lab_src[ov_int], axis=-1)
+                color_deltas.append(float(np.median(delta_e)))
+
+    mean_dx = float(np.mean([c[0] for c in centroid_shifts])) if centroid_shifts else 0.0
+    mean_dy = float(np.mean([c[1] for c in centroid_shifts])) if centroid_shifts else 0.0
+    return {
+        "fg_silhouette_iou": round(float(np.mean(ious)), 4) if ious else None,
+        "fg_area_ratio": round(float(np.mean(area_ratios)), 4) if area_ratios else None,
+        "fg_centroid_shift_xy": [round(mean_dx, 4), round(mean_dy, 4)],
+        "contour_discernible_rate": round(float(np.mean(discernible_rates)), 4) if discernible_rates else None,
+        "low_contrast_boundary_rate": round(float(np.mean(low_contrast_rates)), 4) if low_contrast_rates else None,
+        "interior_color_delta_e": round(float(np.median(color_deltas)), 2) if color_deltas else None,
+    }
+
+
+def world_to_ortho_pixel(
+    val_h: float,
+    val_v: float,
+    center_h: float,
+    center_v: float,
+    ortho_scale: float,
+    res_px: int,
+) -> tuple[int, int]:
+    """Project world coordinates onto Blender's square `ORTHO` camera raster."""
+    scale = max(float(ortho_scale), 1e-4)
+    u = ((float(val_h) - float(center_h)) / scale + 0.5) * float(res_px)
+    v = (0.5 - (float(val_v) - float(center_v)) / scale) * float(res_px)
+    return int(round(u)), int(round(v))
+
+
+def _load_ref_tracks_and_bounds(
+    ref_dir: Path | None,
+) -> tuple[dict[str, dict[str, np.ndarray]], dict[str, list[float]] | None]:
+    if ref_dir is None or not (ref_dir / "scene_ref.json").is_file():
+        return {}, None
+    tracks: dict[str, dict[str, np.ndarray]] = {}
+    mins = [999.0, 999.0, 999.0]
+    maxs = [-999.0, -999.0, -999.0]
+    for name in list_entities(ref_dir):
+        try:
+            tr = get_entity_track(name, ref_dir=ref_dir)
+        except Exception:
+            continue
+        tracks[name] = tr
+        cent = tr.get("centroid_3d")
+        vis = tr.get("visible")
+        if cent is not None and vis is not None and np.any(vis):
+            pts = cent[vis.astype(bool)]
+            pts = pts[np.all(np.isfinite(pts), axis=-1)]
+            if len(pts):
+                for i in range(3):
+                    mins[i] = min(mins[i], float(np.min(pts[:, i])))
+                    maxs[i] = max(maxs[i], float(np.max(pts[:, i])))
+    bounds = {"min": mins, "max": maxs} if mins[0] <= maxs[0] else None
+    return tracks, bounds
+
+
+def compose_review_4d_sheet(
+    raw_check: dict[str, Any],
+    work_dir: Path,
+    out_jpg: Path,
+    *,
+    video_frames_rgb: np.ndarray | None = None,
+    ref_tracks: dict[str, dict[str, np.ndarray]] | None = None,
+) -> Path:
+    """Compose a 2-row diagnostic review image (camera contour overlays + ortho Plan/Side tracks)."""
+    diag_frames: list[int] = raw_check.get("diagnostic_frames", [])
+    n_vid = len(video_frames_rgb) if video_frames_rgb is not None else 0
+    f_start, f_end = raw_check.get("frame_range", [1, max(1, n_vid)])
+    ortho_meta = raw_check.get("ortho_projection", {"center_xyz": [0.0, 0.0, 0.15], "ortho_scale": 1.2, "resolution_px": 360})
+    cx, cy, cz = ortho_meta["center_xyz"]
+    o_scale = float(ortho_meta["ortho_scale"])
+    o_res = int(ortho_meta["resolution_px"])
+
+    top_panels: list[Image.Image] = []
+    cell_w, cell_h = 320, 240
+    for df in diag_frames[:4]:
+        cam_png = work_dir / f"cam_f{df:04d}.png"
+        if cam_png.is_file():
+            rgba = np.asarray(Image.open(cam_png).convert("RGBA"), dtype=np.float32)
+            cell_h, cell_w = rgba.shape[:2]
+        else:
+            rgba = np.zeros((cell_h, cell_w, 4), dtype=np.float32)
+
+        if video_frames_rgb is not None and n_vid > 0:
+            ratio = float(df - f_start) / float(max(1, f_end - f_start))
+            v_idx = int(np.clip(round(ratio * (n_vid - 1)), 0, n_vid - 1))
+            src_rgb = cv2.resize(video_frames_rgb[v_idx], (cell_w, cell_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+        else:
+            v_idx = df - f_start
+            src_rgb = np.full((cell_h, cell_w, 3), 235.0, dtype=np.float32)
+
+        alpha = (rgba[..., 3:4] / 255.0) * 0.58
+        blended = np.clip(src_rgb * (1.0 - alpha) + rgba[..., :3] * alpha, 0, 255).astype(np.uint8)
+        fg_mask = (rgba[..., 3] > 20).astype(np.uint8)
+        if np.any(fg_mask):
+            cnts, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(blended, cnts, -1, (0, 240, 255), 2)
+
+        pil_cell = Image.fromarray(blended)
+        dc = ImageDraw.Draw(pil_cell)
+        dc.rectangle([4, 4, 205, 24], fill=(15, 15, 15))
+        dc.text((8, 7), f"Blend f={df} | Video f={v_idx}", fill=(0, 240, 255))
+        top_panels.append(pil_cell)
+
+    if not top_panels:
+        top_panels.append(Image.new("RGB", (cell_w, cell_h), (235, 235, 235)))
+
+    row1_w = cell_w * len(top_panels)
+    bottom_size = max(o_res, row1_w // 2)
+    total_w = max(row1_w, bottom_size * 2)
+    sheet = Image.new("RGB", (total_w, cell_h + bottom_size), (28, 30, 34))
+    for idx, panel in enumerate(top_panels):
+        sheet.paste(panel, ((total_w - row1_w) // 2 + idx * cell_w, 0))
+
+    def _build_ortho(img_name: str, title: str, is_plan: bool) -> Image.Image:
+        p_file = work_dir / img_name
+        if p_file.is_file():
+            base = Image.open(p_file).convert("RGB").resize((bottom_size, bottom_size), Image.Resampling.BILINEAR)
+        else:
+            base = Image.new("RGB", (bottom_size, bottom_size), (240, 242, 245))
+        draw = ImageDraw.Draw(base)
+        c_v = cy if is_plan else cz
+        ax_v = 1 if is_plan else 2
+
+        if not is_plan:
+            _, py_z0 = world_to_ortho_pixel(cx, 0.0, cx, cz, o_scale, bottom_size)
+            if 0 <= py_z0 < bottom_size:
+                draw.line([(12, py_z0), (bottom_size - 12, py_z0)], fill=(150, 150, 150), width=1)
+                draw.text((16, py_z0 + 2), "z=0", fill=(110, 110, 110))
+
+        if ref_tracks:
+            for r_idx, (r_name, r_tr) in enumerate(ref_tracks.items()):
+                col = PALETTE_RGB[r_idx % len(PALETTE_RGB)]
+                cent = r_tr.get("centroid_3d")
+                vis = r_tr.get("visible")
+                if cent is None or vis is None or not np.any(vis):
+                    continue
+                pts_px = [
+                    world_to_ortho_pixel(float(cent[fi, 0]), float(cent[fi, ax_v]), cx, c_v, o_scale, bottom_size)
+                    for fi in np.where(vis.astype(bool))[0]
+                    if np.all(np.isfinite(cent[fi]))
+                ]
+                for k in range(len(pts_px) - 1):
+                    mid = ((pts_px[k][0] + pts_px[k + 1][0]) // 2, (pts_px[k][1] + pts_px[k + 1][1]) // 2)
+                    draw.line([pts_px[k], mid], fill=col, width=2)
+                if pts_px:
+                    draw.text((pts_px[0][0] + 5, pts_px[0][1] - 12), f"ref:{r_name}", fill=col)
+
+        for g_idx, (g_name, g_pts) in enumerate(sorted(raw_check.get("group_trajectories", {}).items())):
+            if not g_pts:
+                continue
+            col = PALETTE_RGB[(g_idx + 2) % len(PALETTE_RGB)]
+            px_list = [world_to_ortho_pixel(float(pt[0]), float(pt[ax_v]), cx, c_v, o_scale, bottom_size) for pt in g_pts]
+            if len(px_list) >= 2:
+                draw.line(px_list, fill=col, width=3)
+            p0, p1 = px_list[0], px_list[-1]
+            draw.ellipse([p0[0] - 4, p0[1] - 4, p0[0] + 4, p0[1] + 4], outline=(255, 255, 255), fill=col, width=1)
+            draw.rectangle([p1[0] - 4, p1[1] - 4, p1[0] + 4, p1[1] + 4], outline=(255, 255, 255), fill=col, width=1)
+            draw.text((p0[0] + 6, p0[1] + 2), g_name, fill=(255, 255, 255))
+
+        for exc in raw_check.get("exceptions", [])[:6]:
+            pxyz = exc.get("peak_xyz")
+            if pxyz and len(pxyz) == 3:
+                ex_u, ex_v = world_to_ortho_pixel(float(pxyz[0]), float(pxyz[ax_v]), cx, c_v, o_scale, bottom_size)
+                draw.ellipse([ex_u - 9, ex_v - 9, ex_u + 9, ex_v + 9], outline=(255, 45, 45), width=3)
+                draw.text((ex_u + 11, ex_v - 7), f"! f={exc['peak_frame']}", fill=(255, 60, 60))
+
+        draw.rectangle([6, 6, min(bottom_size - 6, 360), 28], fill=(18, 18, 20))
+        draw.text((10, 9), title, fill=(245, 245, 245))
+        return base
+
+    x_b = (total_w - bottom_size * 2) // 2
+    sheet.paste(_build_ortho("ortho_plan.png", "ORTHO TOP (+Z: XY) [solid=blend, dash=ref]", True), (x_b, cell_h))
+    sheet.paste(_build_ortho("ortho_side.png", "ORTHO SIDE (-Y: XZ) [red ring=violation]", False), (x_b + bottom_size, cell_h))
+
+    out_jpg.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_jpg, quality=88)
+    return out_jpg
+
+
+def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> str:
+    """Format a compact diagnostic Markdown summary for the coding agent."""
+    groups = raw_check.get("entity_groups", {})
+    lines = [
+        f"# 4D Physical & Visual Inspection Report (`status: {raw_check.get('status')}`)",
+        "",
+        f"- **Candidate `.blend` SHA-256**: `{blend_sha256[:16]}` | **Timeline**: `{raw_check.get('frame_range')}` (`{raw_check.get('num_frames')}` frames)",
+        f"- **Camera Present**: `{raw_check.get('has_camera')}` | **Opaque RGB World**: `{not bool(raw_check.get('film_transparent'))}` | **Moving Groups**: `{raw_check.get('moving_groups')}`",
+        f"- **Entity Groups**: `{ {k: len(v) for k, v in groups.items()} }` (Support: `{raw_check.get('support_objects')}`)",
+        f"- **Physical Violation Frame Rate**: `{raw_check.get('violation_frame_rate', 0.0) * 100.0:.1f}%`",
+        "",
+    ]
+
+    excs = raw_check.get("exceptions", [])
+    if excs:
+        lines.append("## Physical Exceptions (Top 6)")
+        for ex in excs[:6]:
+            kind = ex["kind"]
+            pair_str = f"{ex['pair'][0]} <-> {ex['pair'][1]}"
+            hint = ""
+            if kind == "SOLID_CONTAINMENT":
+                hint = " -> Enclosing mesh is a closed solid; model an open/hollow cavity."
+            elif kind == "ARTICULATED_SELF_PENETRATION":
+                hint = " -> Moving sub-part intersects its assembly; verify pivot and rotation direction."
+            lines.append(
+                f"- **{kind}**: `{pair_str}` at frames `{ex['intervals']}` "
+                f"(peak frame `{ex['peak_frame']}`, depth `{ex['max_depth_m']:.3f}m`, xyz `{ex['peak_xyz']}`){hint}"
+            )
+        lines.append("")
+    else:
+        lines.append("## Physical Collision & Containment Check: `PASS`\n")
+
+    lock_res = raw_check.get("entity_lock")
+    if lock_res:
+        state = "PASS" if lock_res.get("passed") else "FAIL"
+        lines.append(f"## Source-View Entity Lock: `{state}`")
+        lines.append(
+            f"- **Tracked Source Movers**: `{lock_res.get('source_movers')}` | "
+            f"**Candidate Groups**: `{lock_res.get('group_count')}` | "
+            f"**Missing**: `{lock_res.get('missing')}`"
+        )
+        lines.append("")
+
+    kin = raw_check.get("kinematic_anomalies", [])
+    vols = raw_check.get("volume_anomalies", [])
+    if kin or vols:
+        lines.append("## Kinematic & Volume Warnings")
+        for item in kin[:4]:
+            lines.append(f"- **{item['kind']}** on `{item['group']}` at frame `{item['frame']}`: `{item}`")
+        for item in vols[:4]:
+            lines.append(
+                f"- **VOLUME_DRIFT** on `{item['group']}`: ratio range `[{item['min_volume_ratio']}, {item['max_volume_ratio']}]`"
+            )
+        lines.append("")
+
+    contacts = raw_check.get("contact_schedule", [])
+    if contacts:
+        lines.append("## Observed Surface Contact Schedule (`gap <= 8mm`)")
+        for ct in contacts[:6]:
+            lines.append(f"- `{ct['pair']}` in contact at frames `{ct['intervals']}`")
+        lines.append("")
+
+    vis = raw_check.get("visual_audit") or {}
+    if vis:
+        lines.append("## Source-Camera Framing & Boundary Contrast Audit")
+        lines.append(
+            f"- **Foreground Silhouette IoU**: `{vis.get('fg_silhouette_iou')}` | "
+            f"**Area Ratio**: `{vis.get('fg_area_ratio')}` | "
+            f"**Center Shift `(dx, dy)`**: `{vis.get('fg_centroid_shift_xy')}`"
+        )
+        lines.append(
+            f"- **Contour Discernible Rate**: `{vis.get('contour_discernible_rate')}` | "
+            f"**Low-Contrast Boundary Rate**: `{vis.get('low_contrast_boundary_rate')}` | "
+            f"**Interior Color ΔE76**: `{vis.get('interior_color_delta_e')}`"
+        )
+    for warning in raw_check.get("visual_warnings", []):
+        lines.append(f"- **WARNING**: {warning}")
+    if vis or raw_check.get("visual_warnings"):
+        lines.append("")
+
+    lines.append(
+        "> Inspect `review_4d_sheet.jpg`: Row 1 overlays rendered contours (cyan) on source RGB; "
+        "Row 2 plots orthographic Top (XY) and Side (XZ) trajectories."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def run_check4d(
+    blend_path: str | Path,
+    out_dir: str | Path,
+    *,
+    video_path: str | Path | None = None,
+    ref_dir: str | Path | None = None,
+    blender_bin: str | None = None,
+    config: VerificationConfig | None = None,
+    foreground_mode: str = "auto",
+    no_render: bool | None = None,
+    audit_visual: bool | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Execute headless `blender_audit.py` and write `report.json`, `report.md`, and `review_4d_sheet.jpg`."""
+    vcfg = config or VerificationConfig()
+    b_path = Path(blend_path)
+    if not b_path.is_file():
+        raise FileNotFoundError(f"Blend file not found: {b_path}")
+
+    o_dir = Path(out_dir)
+    o_dir.mkdir(parents=True, exist_ok=True)
+    paths = resolve_runtime_paths(blender_bin)
+    env = build_headless_blender_env(paths.blender_bin)
+
+    effective_no_render = vcfg.no_render if no_render is None else no_render
+    effective_audit_visual = vcfg.audit_visual if audit_visual is None else audit_visual
+    effective_timeout = vcfg.timeout_s if timeout is None else timeout
+
+    blend_sha = hashlib.sha256(b_path.read_bytes()).hexdigest()
+    r_dir = Path(ref_dir) if ref_dir else None
+    ref_tracks, ref_bounds = _load_ref_tracks_and_bounds(r_dir)
+
+    video_frames = None
+    cam_w, cam_h = 320, 240
+    if video_path and Path(video_path).is_file() and not effective_no_render:
+        video_frames, _, (orig_w, orig_h) = read_video_rgb_frames(Path(video_path), max_side=480)
+        cam_w = 320
+        cam_h = max(180, int(round(320.0 * float(orig_h) / float(max(1, orig_w)) / 4.0)) * 4)
+
+    script_path = Path(__file__).resolve().parent / "blender_audit.py"
+    cmd = [
+        paths.blender_bin,
+        "--background",
+        "-noaudio",
+        "--factory-startup",
+        str(b_path),
+        "--python",
+        str(script_path),
+        "--",
+        "--out-dir",
+        str(o_dir),
+        "--resolution",
+        str(vcfg.resolution_px),
+        "--max-eval-frames",
+        str(vcfg.max_eval_frames),
+        "--penetration-threshold",
+        str(vcfg.penetration_threshold_m),
+        "--check-containment",
+        "1" if vcfg.check_solid_containment else "0",
+        "--support-tokens",
+        json.dumps(list(vcfg.support_name_tokens)),
+        "--cam-w",
+        str(cam_w),
+        "--cam-h",
+        str(cam_h),
+        "--no-render",
+        "1" if effective_no_render else "0",
+    ]
+    if ref_bounds is not None:
+        cmd.extend(["--ref-bounds", json.dumps(ref_bounds)])
+
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=effective_timeout, check=False)
+    raw_file = o_dir / "raw_check.json"
+    if not raw_file.is_file():
+        raise RuntimeError(
+            f"blender_audit failed (exit {proc.returncode}).\nSTDOUT:\n{proc.stdout[-800:]}\nSTDERR:\n{proc.stderr[-800:]}"
+        )
+
+    raw_check = json.loads(raw_file.read_text(encoding="utf-8"))
+    raw_check["blend_sha256"] = blend_sha
+
+    warnings: list[str] = []
+    if vcfg.require_opaque_rgb_world and raw_check.get("film_transparent"):
+        warnings.append(
+            "`TRANSPARENT_WORLD_BACKGROUND`: `scene.render.film_transparent` is `True`. "
+            "Set `film_transparent = False` and match the world background to the source video modality."
+        )
+        if raw_check.get("status") == "clean":
+            raw_check["status"] = "needs_refinement"
+
+    if vcfg.enable_entity_lock and r_dir is not None and (r_dir / "scene_ref.json").is_file():
+        projected = raw_check.get("projected") or {}
+        if projected or raw_check.get("has_camera"):
+            lock_res = evaluate_entity_lock_from_ref(r_dir, projected, threshold=vcfg.entity_lock_threshold)
+            raw_check["entity_lock"] = lock_res
+            if not lock_res["passed"] and raw_check.get("status") == "clean":
+                raw_check["status"] = "needs_refinement"
+
+    if not effective_no_render:
+        sheet_path = compose_review_4d_sheet(
+            raw_check,
+            o_dir,
+            o_dir / "review_4d_sheet.jpg",
+            video_frames_rgb=video_frames,
+            ref_tracks=ref_tracks,
+        )
+        raw_check["review_sheet_path"] = str(sheet_path)
+
+        vis_audit = compute_visual_and_contour_audit(
+            raw_check,
+            o_dir,
+            video_frames,
+            foreground_mode=foreground_mode,
+            min_dl=vcfg.boundary_contrast_min_dl,
+            min_dc=vcfg.boundary_contrast_min_dc,
+        )
+        if vis_audit:
+            raw_check["visual_audit"] = vis_audit
+            low_c = vis_audit.get("low_contrast_boundary_rate")
+            iou = vis_audit.get("fg_silhouette_iou")
+            ar = vis_audit.get("fg_area_ratio")
+            if low_c is not None and low_c > vcfg.max_low_contrast_rate:
+                warnings.append(
+                    f"`LOW_BOUNDARY_CONTRAST` (`low_contrast_boundary_rate={low_c:.1%}`): "
+                    f"Foreground edges blend into the adjacent background (`|ΔL*| < {vcfg.boundary_contrast_min_dl}` and `ΔC* < {vcfg.boundary_contrast_min_dc}`). "
+                    "Adjust lighting separation, roughness, or albedo contrast to match the source frames."
+                )
+            if ar is not None and (ar < 0.42 or ar > 2.25):
+                warnings.append(
+                    f"`CAMERA_FRAMING_SCALE_MISMATCH` (`area_ratio={ar:.2f}`, `IoU={iou}`): "
+                    "Rendered foreground scale differs strongly from the source video."
+                )
+            elif iou is not None and iou < 0.28:
+                warnings.append(
+                    f"`LOW_SOURCE_SILHOUETTE_IOU` (`IoU={iou:.2f}`, `shift={vis_audit.get('fg_centroid_shift_xy')}`): "
+                    "Rendered foreground overlaps poorly with the source silhouette."
+                )
+            if effective_audit_visual and warnings and raw_check.get("status") == "clean":
+                if (low_c is not None and low_c > vcfg.max_low_contrast_rate) or (ar is not None and (ar < 0.38 or ar > 2.5)):
+                    raw_check["status"] = "needs_refinement"
+
+    if effective_audit_visual and warnings:
+        raw_check["visual_warnings"] = warnings
+    elif vcfg.require_opaque_rgb_world and raw_check.get("film_transparent"):
+        raw_check["visual_warnings"] = warnings[:1]
+
+    report_md = format_check4d_report_md(raw_check, blend_sha)
+    (o_dir / "report.md").write_text(report_md, encoding="utf-8")
+    (o_dir / "report.json").write_text(json.dumps(raw_check, indent=2), encoding="utf-8")
+    raw_check["report_md"] = report_md
+    return raw_check

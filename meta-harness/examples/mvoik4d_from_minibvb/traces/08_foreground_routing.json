@@ -1,0 +1,39 @@
+{
+  "description": "Controlled cluttered-background foreground segmentation audit (20 clips x 32 frames, strategy frozen on 12 dev clips).",
+  "cohort": "core-20 synthetic textured backgrounds",
+  "splits": {
+    "dev_12": {
+      "n": 12,
+      "legacy_iou": 0.5785,
+      "salient_only_iou": 0.8325,
+      "routed_iou": 0.9831,
+      "routed_precision": 0.9936,
+      "routed_recall": 0.9894,
+      "routed_min_iou": 0.9544
+    },
+    "heldout_8": {
+      "n": 8,
+      "legacy_iou": 0.3896,
+      "salient_only_iou": 0.8235,
+      "routed_iou": 0.921,
+      "routed_precision": 0.9423,
+      "routed_recall": 0.9781,
+      "routed_min_iou": 0.5518
+    },
+    "all_20": {
+      "n": 20,
+      "legacy_iou": 0.5029,
+      "salient_only_iou": 0.8289,
+      "routed_iou": 0.9583,
+      "routed_precision": 0.9731,
+      "routed_recall": 0.9849,
+      "routed_min_iou": 0.5518
+    }
+  },
+  "heldout_worst_case": {
+    "scene": "0097_minion_in_box_turn_1",
+    "texture_group": "clutter",
+    "legacy_iou": 0.5834,
+    "routed_iou": 0.5518
+  }
+}

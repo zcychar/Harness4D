@@ -1,0 +1,40 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python & tooling
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local caches, weights, videos & binary scene artifacts
+cache/
+outputs/
+runs/
+*.blend
+*.blend1
+*.ply
+*.mp4
+*.mov
+*.npz
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.tar.gz
+*.zip

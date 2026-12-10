@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "harness4d"
+version = "0.1.0"
+description = "Minimal, general-purpose 4D perception and physical verification harness for Blender coding agents."
+readme = "README.md"
+license = { file = "../LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "jinja2>=3.1",
+    "numpy>=1.26",
+    "opencv-python-headless>=4.9",
+    "pillow>=10.0",
+    "pyyaml>=6.0",
+    "scipy>=1.11",
+]
+
+[project.optional-dependencies]
+openai = ["openai>=1.50"]
+vision = ["torch>=2.2", "einops>=0.7", "timm>=1.0", "huggingface-hub>=0.24"]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+harness4d = "harness4d.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/harness4d"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "blender: requires a headless Blender 4.2+ executable on BLENDER_BIN or PATH",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]

@@ -1,0 +1,15 @@
+# Minimal Mini-BVB-equivalent seed configuration:
+# 2D frame inspection + headless bash Blender execution only (no 4D perception or check4d loop).
+
+perception:
+  enabled: false
+  enable_on_demand_track: false
+  max_frames_per_request: 32
+
+verification:
+  enabled: false
+  enable_entity_lock: false
+
+loop:
+  max_turns: 12
+  require_verified_sha_for_done: false

@@ -1,0 +1,55 @@
+{
+  "description": "Same-asset detector isolation across 19 multi-group scenes (608 total evaluated frames).",
+  "cohort": "core-20 (19/20 multi-group)",
+  "totals": {
+    "valid_scenes": 19,
+    "total_frames": 608,
+    "grouped_flagged_frames": 56,
+    "flat_single_mesh_flagged_frames": 503,
+    "added_frames_from_flattening": 447,
+    "added_involving_rigid_seams": 413,
+    "removed_frames": 0
+  },
+  "sample_scenes": {
+    "0000_cut_apple_1": {
+      "groups": 2,
+      "full": 17,
+      "flat": 32,
+      "added": 15,
+      "fixed": 15,
+      "rigid_pairs": 3
+    },
+    "0001_cut_banana_1": {
+      "groups": 3,
+      "full": 0,
+      "flat": 32,
+      "added": 32,
+      "fixed": 32,
+      "rigid_pairs": 2
+    },
+    "0004_brick_fall_1": {
+      "groups": 2,
+      "full": 0,
+      "flat": 0,
+      "added": 0,
+      "fixed": 0,
+      "rigid_pairs": 0
+    },
+    "0005_brick_fall_2": {
+      "groups": 2,
+      "full": 0,
+      "flat": 0,
+      "added": 0,
+      "fixed": 0,
+      "rigid_pairs": 0
+    },
+    "0010_peel_pear_1": {
+      "groups": 3,
+      "full": 0,
+      "flat": 0,
+      "added": 0,
+      "fixed": 0,
+      "rigid_pairs": 0
+    }
+  }
+}

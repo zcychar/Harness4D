@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install harness4d (CPU / dev extras)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "./harness[dev]"
+
+      - name: Lint with ruff
+        run: ruff check harness/src harness/tests harness/scripts harness/examples meta-harness/tools meta-harness/tests
+
+      - name: Run static leakage and contract validator
+        run: |
+          python meta-harness/tools/validate_candidate.py \
+            --target harness/src \
+            --target harness/prompts \
+            --target harness/configs \
+            --forbidden meta-harness/examples/mvoik4d_from_minibvb/forbidden_references.yaml \
+            --require-symbol loop.py:run_episode \
+            --require-symbol check.py:run_check4d
+
+      - name: Test meta-harness tools and example ledger
+        run: pytest -v meta-harness/tests
+
+      - name: Test harness4d (offline)
+        run: pytest -v -m "not blender" harness/tests
+
+      - name: Smoke-test CLI
+        run: harness4d --help
+
+      - name: Repository hygiene checks
+        run: |
+          ! grep -rnE '(/Users/|/home/|/data/hlou|/workspace/ubuntu-test|/workspace/tree-rl|4A6000|10A6000|11-11-reserve|tree-rl-rollout|phyll1s0|gpt-6|gpt-5\.4|6\.2-sol|astra|sk-[A-Za-z0-9]{16,})' . --exclude-dir=.git --exclude-dir=.github --exclude-dir=__pycache__ --exclude-dir=.pytest_cache --exclude-dir=.ruff_cache --exclude-dir='*.egg-info' --exclude=forbidden_references.yaml
+          test -z "$(find . -not -path './.git*' -size +2M)"

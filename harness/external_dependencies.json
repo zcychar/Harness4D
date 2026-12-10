@@ -1,0 +1,32 @@
+{
+  "models": [
+    {
+      "name": "vggt",
+      "repo_id": "facebook/VGGT-1B",
+      "revision": "main",
+      "local_subdir": "vggt",
+      "purpose": "Feed-forward multi-frame 3D pointmaps, depth confidence, and camera poses."
+    },
+    {
+      "name": "sam2_large",
+      "repo_id": "facebook/sam2.1-hiera-large",
+      "revision": "main",
+      "local_subdir": "sam2.1-hiera-large",
+      "purpose": "High-accuracy video instance mask propagation."
+    },
+    {
+      "name": "sam2_small",
+      "repo_id": "facebook/sam2.1-hiera-small",
+      "revision": "main",
+      "local_subdir": "sam2.1-hiera-small",
+      "purpose": "Lightweight video instance mask propagation."
+    },
+    {
+      "name": "cotracker3",
+      "repo_id": "facebook/cotracker3",
+      "revision": "main",
+      "local_subdir": "cotracker3",
+      "purpose": "Dense 2D surface point trajectory tracking."
+    }
+  ]
+}

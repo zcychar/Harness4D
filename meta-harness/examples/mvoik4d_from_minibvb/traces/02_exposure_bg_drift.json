@@ -1,0 +1,117 @@
+{
+  "description": "Held-out odd source-frame comparison (20 frozen scenes): parent vs global exposure (rolled back) vs per-object BSDF with world background lock.",
+  "cohort": "core-20",
+  "summary_mean_20": {
+    "base": {
+      "iou": 0.8217,
+      "edge": 0.7534,
+      "color": 24.3104,
+      "light": 17.604,
+      "white": 0.116,
+      "bg": 0.3192
+    },
+    "old": {
+      "iou": 0.8176,
+      "edge": 0.7591,
+      "color": 20.4603,
+      "light": 14.0718,
+      "white": 0.0256,
+      "bg": 25.6376
+    },
+    "star": {
+      "iou": 0.8233,
+      "edge": 0.7641,
+      "color": 22.0747,
+      "light": 15.5474,
+      "white": 0.1004,
+      "bg": 0.3219
+    }
+  },
+  "sample_scenes_odd_frames": {
+    "0004_brick_fall_1": {
+      "base": {
+        "iou": 0.7488,
+        "edge": 0.7115,
+        "color": 23.9562,
+        "light": 16.4031,
+        "white": 0.1967,
+        "bg": 0.053
+      },
+      "old": {
+        "iou": 0.7944,
+        "edge": 0.8336,
+        "color": 17.406,
+        "light": 10.0931,
+        "white": 0.0,
+        "bg": 36.2169
+      },
+      "star": {
+        "iou": 0.7952,
+        "edge": 0.8327,
+        "color": 19.1648,
+        "light": 11.833,
+        "white": 0.1115,
+        "bg": 0.1905
+      }
+    },
+    "0020_shuffle_1": {
+      "base": {
+        "iou": 0.7201,
+        "edge": 0.6147,
+        "color": 25.6773,
+        "light": 20.0958,
+        "white": 0.2193,
+        "bg": 0.437
+      },
+      "old": {
+        "iou": 0.7289,
+        "edge": 0.6476,
+        "color": 20.7717,
+        "light": 14.8872,
+        "white": 0.0,
+        "bg": 39.6941
+      },
+      "star": {
+        "iou": 0.7303,
+        "edge": 0.6501,
+        "color": 23.6209,
+        "light": 18.0231,
+        "white": 0.2109,
+        "bg": 0.4682
+      }
+    },
+    "0051_box_open_1": {
+      "base": {
+        "iou": 0.9108,
+        "edge": 0.7707,
+        "color": 22.4585,
+        "light": 17.1788,
+        "white": 0.0701,
+        "bg": 0.0454
+      },
+      "old": {
+        "iou": 0.9257,
+        "edge": 0.8301,
+        "color": 17.295,
+        "light": 10.6373,
+        "white": 0.0,
+        "bg": 39.398
+      },
+      "star": {
+        "iou": 0.9253,
+        "edge": 0.829,
+        "color": 18.5945,
+        "light": 11.6706,
+        "white": 0.0364,
+        "bg": 0.0909
+      }
+    }
+  },
+  "field_notes": {
+    "base": "frozen parent",
+    "old": "global exposure (rejected)",
+    "star": "per-object BSDF + world lock",
+    "bg": "mean abs RGB error (0-255) outside 3px dilated foreground",
+    "color": "median foreground CIE Delta E76"
+  }
+}
