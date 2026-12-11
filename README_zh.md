@@ -4,7 +4,7 @@
 
 [![arXiv](https://img.shields.io/badge/arXiv-2612.08678-b31b1b.svg)](https://arxiv.org/abs/2612.08678)
 
-[论文原文](https://arxiv.org/abs/2612.08678) · [Quickstart](./QUICKSTART.md) · [English README](./README.md) · [`MVOIK-4D` 演化样例](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md)
+[arXiv 论文](https://arxiv.org/abs/2612.08678) · [修订稿 PDF](./paper/Harness4D.pdf) · [投稿源码与实验结果](./paper/README.md) · [Quickstart](./QUICKSTART.md) · [English README](./README.md) · [`MVOIK-4D` 演化样例](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md)
 
 ## 概览
 
@@ -15,6 +15,8 @@
   - `check`：无头 Blender 全时间轴审计（`Collection` 分组 BVH 穿模、6 射线奇偶实心吞没、不透明 RGB 世界检查、相对实际背景的 CIE Lab 边界对比度、可选源视角实体锁与 SHA-256 回执）。
   - `run`：接入任意 OpenAI-compatible 视觉模型的极简多轮闭环。
 - **[`meta-harness/`](./meta-harness)**：外环迭代提示词与规范（[`SKILL.md`](./meta-harness/skills/evolve-harness/SKILL.md)、[`ONBOARDING.md`](./meta-harness/ONBOARDING.md)、[`PROTOCOL.md`](./meta-harness/PROTOCOL.md)、[`ANTI_PATTERNS.md`](./meta-harness/ANTI_PATTERNS.md)）、两个独立 Python 验证脚本（[`validate_candidate.py`](./meta-harness/tools/validate_candidate.py) 与 [`gate.py`](./meta-harness/tools/gate.py)），以及 [`MVOIK-4D` 参考样例](./meta-harness/examples/mvoik4d_from_minibvb/README.md)（含 `domain_spec.md`、`seed_config.yaml`、`evolution_summary.jsonl`、短报与诊断 JSON 片段）。
+
+![单个场景中的重建与验证，以及跨场景的 harness 修改评估](./paper/architecture.png)
 
 ## 快速使用
 
