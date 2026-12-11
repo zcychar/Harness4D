@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,6 +61,11 @@ class GatePolicy:
     min_gain: float = 0.0
     bootstrap_samples: int = 2000
     seed: int = 42
+    min_paired_coverage: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.min_paired_coverage <= 1.0:
+            raise ValueError("min_paired_coverage must be between 0 and 1")
 
 
 def load_policy(path: str | Path) -> GatePolicy:
@@ -70,6 +76,7 @@ def load_policy(path: str | Path) -> GatePolicy:
         min_gain=float(raw.get("min_gain", 0.0)),
         bootstrap_samples=int(raw.get("bootstrap_samples", 2000)),
         seed=int(raw.get("seed", 42)),
+        min_paired_coverage=float(raw.get("min_paired_coverage", 0.0)),
     )
 
 
@@ -89,7 +96,9 @@ def _numeric_map(cases: dict[str, dict[str, Any]], metric: str) -> dict[str, flo
     for cid, row in cases.items():
         val = row.get(metric)
         if not isinstance(val, bool) and val is not None:
-            out[str(cid)] = float(val)
+            number = float(val)
+            if math.isfinite(number):
+                out[str(cid)] = number
     return out
 
 
@@ -103,16 +112,28 @@ def evaluate_gate(parent_record: dict[str, Any], candidate_record: dict[str, Any
         directions.setdefault(pm.metric, pm.direction)
 
     metrics: dict[str, dict[str, Any]] = {}
-    total_cases = max(len(p_cases), len(c_cases))
+    cohort = set(p_cases) | set(c_cases)
+    total_cases = len(cohort)
+    violations: list[dict[str, Any]] = []
+    mean_deltas: dict[str, float] = {}
     for idx, (metric, direction) in enumerate(sorted(directions.items())):
         p_map = _numeric_map(p_cases, metric)
         c_map = _numeric_map(c_cases, metric)
         shared = sorted(set(p_map) & set(c_map))
         if not shared:
             continue
+        if len(shared) / total_cases < policy.min_paired_coverage:
+            violations.append({
+                "metric": metric,
+                "reason": "insufficient paired coverage",
+                "coverage": f"{len(shared)}/{total_cases}",
+                "required_fraction": policy.min_paired_coverage,
+                "unpaired_cases": sorted(cohort.difference(shared)),
+            })
         p_vals = [p_map[k] for k in shared]
         c_vals = [c_map[k] for k in shared]
         deltas = [c - p for p, c in zip(p_vals, c_vals, strict=True)]
+        mean_deltas[metric] = mean(deltas)
         sign = 1.0 if direction == "higher" else -1.0
         lo, hi = paired_bootstrap_ci(deltas, samples=policy.bootstrap_samples, seed=policy.seed + idx)
         metrics[metric] = {
@@ -120,20 +141,20 @@ def evaluate_gate(parent_record: dict[str, Any], candidate_record: dict[str, Any
             "coverage": f"{len(shared)}/{total_cases}",
             "parent_mean": round(mean(p_vals), 6),
             "candidate_mean": round(mean(c_vals), 6),
-            "mean_delta": round(mean(deltas), 6),
+            "mean_delta": round(mean_deltas[metric], 6),
             "ci95": [round(lo, 6), round(hi, 6)],
             "improved": sum(1 for d in deltas if sign * d > 1e-12),
             "regressed": sum(1 for d in deltas if sign * d < -1e-12),
             "tied": sum(1 for d in deltas if abs(d) <= 1e-12),
         }
 
-    violations: list[dict[str, Any]] = []
     for rule in policy.hard_rules:
         comp = metrics.get(rule.metric)
         if comp is None:
             violations.append({"metric": rule.metric, "reason": "missing paired observations"})
             continue
-        regression = -comp["mean_delta"] if rule.direction == "higher" else comp["mean_delta"]
+        delta = mean_deltas[rule.metric]
+        regression = -delta if rule.direction == "higher" else delta
         if regression > rule.max_regression + 1e-12:
             violations.append(
                 {
@@ -151,7 +172,8 @@ def evaluate_gate(parent_record: dict[str, Any], candidate_record: dict[str, Any
         if comp is None:
             violations.append({"metric": pm.metric, "reason": "missing primary metric observations"})
             continue
-        signed_delta = comp["mean_delta"] if pm.direction == "higher" else -comp["mean_delta"]
+        delta = mean_deltas[pm.metric]
+        signed_delta = delta if pm.direction == "higher" else -delta
         scalar_gain += pm.weight * (signed_delta / pm.scale)
 
     recommendation = "promote" if (not violations and scalar_gain >= policy.min_gain) else "rollback"

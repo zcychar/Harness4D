@@ -107,3 +107,29 @@ def test_mvoik4d_example_ledger_and_short_reports() -> None:
         if row["parent"] is not None:
             assert row["parent"] in seen
     assert {"baseline", "promote", "rollback", "distill", "prune"} <= {r["status"] for r in rows}
+
+
+def test_gate_counts_unpaired_cases_and_rejects_incomplete_cohort():
+    gate = _load_tool("gate")
+    parent = {"a": {"score": 1}, "b": {"score": 2}}
+    candidate = {"a": {"score": 3}, "c": {"score": 3}}
+    metric = gate.PrimaryMetric("score", "higher")
+    strict = gate.GatePolicy(primary_metrics=(metric,), min_paired_coverage=1.0)
+    result = gate.evaluate_gate(parent, candidate, strict)
+    assert result["metrics"]["score"]["coverage"] == "1/3"
+    assert result["recommendation"] == "rollback"
+    assert result["violations"][0]["unpaired_cases"] == ["b", "c"]
+    exploratory = gate.GatePolicy(primary_metrics=(metric,))
+    assert gate.evaluate_gate(parent, candidate, exploratory)["recommendation"] == "promote"
+
+
+def test_gate_uses_finite_pairs_and_full_precision_for_decisions():
+    gate = _load_tool("gate")
+    strict = gate.GatePolicy(hard_rules=(gate.HardRule("loss", "lower"),), min_paired_coverage=1.0)
+    parent = {"a": {"loss": 0}, "b": {"loss": 0}}
+    for missing in (None, float("nan"), float("inf"), True):
+        result = gate.evaluate_gate(parent, {"a": {"loss": 0}, "b": {"loss": missing}}, strict)
+        assert result["metrics"]["loss"]["coverage"] == "1/2"
+        assert result["recommendation"] == "rollback"
+    tiny_regression = {"a": {"loss": 0.0000001}, "b": {"loss": 0.0000001}}
+    assert gate.evaluate_gate(parent, tiny_regression, strict)["recommendation"] == "rollback"
