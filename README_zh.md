@@ -4,7 +4,7 @@
 
 [![arXiv](https://img.shields.io/badge/arXiv-2612.08678-b31b1b.svg)](https://arxiv.org/abs/2612.08678)
 
-[arXiv 论文](https://arxiv.org/abs/2612.08678) · [修订稿 PDF](./paper/Harness4D.pdf) · [投稿源码与实验结果](./paper/README.md) · [Quickstart](./QUICKSTART.md) · [English README](./README.md) · [`MVOIK-4D` 演化样例](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md)
+[arXiv 论文](https://arxiv.org/abs/2612.08678) · [修订稿 PDF](./paper/Harness4D.pdf) · [投稿源码 ZIP](./paper/Harness4D_arxiv.zip) · [投稿摘要与实验结果](./paper/README.md#submission-abstract) · [Quickstart](./QUICKSTART.md) · [English README](./README.md) · [`MVOIK-4D` 演化样例](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md)
 
 ## 概览
 

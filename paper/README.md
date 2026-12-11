@@ -4,7 +4,11 @@
 
 Hao Lou and Chengyu Zhang contributed equally. Both authors are affiliated with Shanghai Jiao Tong University.
 
-[Read the revised manuscript](./Harness4D.pdf) · [Download the LaTeX submission package](./Harness4D_arxiv.tar.gz) · [View the public arXiv version history](https://arxiv.org/abs/2612.08678)
+[Read the revised manuscript](./Harness4D.pdf) · [Download the submission ZIP](./Harness4D_arxiv.zip) · [View the public arXiv version history](https://arxiv.org/abs/2612.08678)
+
+## Submission abstract
+
+A gripper can appear to grasp an object in a video even when its reconstructed jaws pass through the object in 3D. Harness4D addresses this ambiguity when converting a single RGB video into an editable, animated Blender scene. A coding agent uses object tracks and depth estimates to reconstruct how objects move through contact and occlusion. It then checks the resulting animation: where do meshes intersect, does a hidden object reappear at the right time, and do the rendered outlines match the video? These checks identify which objects and frames need revision. Across scenes, a second loop tests proposed changes to the reconstruction procedure against the previous version on the same clips, so that an edit that improves appearance can be rejected if it introduces collisions. On 20 Drive-20 clips, Harness4D reduces the mean fraction of frames with inter-object penetration from 78.23% for Mini-BVB to 9.48%, while improving four-view masked PSNR by 0.69 dB. On the separate Core-20 set, screening refinements reduces penetration from 12.66% to 8.75% while preserving the ungated model's four-view CLIP score.
 
 ## Reading the results
 
@@ -20,8 +24,7 @@ Hao Lou and Chengyu Zhang contributed equally. Both authors are affiliated with 
 Extract the archive into an empty directory. It contains the root manuscript, the BibTeX database and compiled bibliography, and the nine figures used in the paper.
 
 ```sh
-mkdir harness4d-paper
-tar -xzf Harness4D_arxiv.tar.gz -C harness4d-paper
+unzip Harness4D_arxiv.zip -d harness4d-paper
 cd harness4d-paper
 pdflatex -interaction=nonstopmode -halt-on-error main.tex
 pdflatex -interaction=nonstopmode -halt-on-error main.tex

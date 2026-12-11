@@ -8,7 +8,7 @@
 [![Blender 4.2+](https://img.shields.io/badge/Blender-4.2%2B-e87d0d.svg)](https://www.blender.org/)
 [![CI](https://github.com/zcychar/Harness4D/actions/workflows/ci.yml/badge.svg)](./.github/workflows/ci.yml)
 
-[arXiv paper](https://arxiv.org/abs/2612.08678) · [Revised manuscript (PDF)](./paper/Harness4D.pdf) · [Paper source and results](./paper/README.md) · [Quickstart](./QUICKSTART.md) · [中文概览](./README_zh.md) · [`harness4d` Docs](./harness/README.md) · [`meta-harness` Guide](./meta-harness/README.md) · [`MVOIK-4D` Example](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md)
+[arXiv paper](https://arxiv.org/abs/2612.08678) · [Revised manuscript (PDF)](./paper/Harness4D.pdf) · [Submission ZIP](./paper/Harness4D_arxiv.zip) · [Abstract and results](./paper/README.md#submission-abstract) · [Quickstart](./QUICKSTART.md) · [中文概览](./README_zh.md) · [`harness4d` Docs](./harness/README.md) · [`meta-harness` Guide](./meta-harness/README.md) · [`MVOIK-4D` Example](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md)
 
 ![Harness4D qualitative comparison](./assets/teaser.jpg)
 
