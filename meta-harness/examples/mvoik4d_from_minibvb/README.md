@@ -17,6 +17,10 @@ This folder organizes how we started from a **`Mini-BVB`-style baseline** (2D vi
 | `reports/00..09.md` | Short (≤ 30-line) per-iteration diagnosis notes. |
 | `traces/*.json` | Four sanitized real diagnostic JSON excerpts backing steps `02`, `04`, `07`, and `08`. |
 
+## Independent replay evaluation
+
+[Core-20 judge scores](./evaluation/README.md) include all four views and three scoring rounds for Mini-BVB, AHa-3D, frozen v2 and the gated replay. The accompanying script recomputes the table and counts improvements and regressions by scene.
+
 ## Running the Next Iteration (`10_...`)
 
 1. Point your coding agent to [skills/evolve-harness/SKILL.md](../../skills/evolve-harness/SKILL.md) together with [domain_spec.md](./domain_spec.md), [evolution_summary.jsonl](./evolution_summary.jsonl), and `traces/`.

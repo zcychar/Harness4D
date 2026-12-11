@@ -3,6 +3,7 @@
 bootstrap_samples: 2000
 seed: 42
 min_gain: 0.003
+min_paired_coverage: 1.0
 
 hard_rules:
   - metric: violation_frame_rate
