@@ -4,7 +4,7 @@
 
 [![arXiv](https://img.shields.io/badge/arXiv-2612.08678-b31b1b.svg)](https://arxiv.org/abs/2612.08678)
 
-[论文原文](https://arxiv.org/abs/2612.08678) · [English README](./README.md) · [`MVOIK-4D` 演化样例](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md)
+[论文原文](https://arxiv.org/abs/2612.08678) · [Quickstart](./QUICKSTART.md) · [English README](./README.md) · [`MVOIK-4D` 演化样例](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md)
 
 ## 概览
 
@@ -18,17 +18,7 @@
 
 ## 快速使用
 
-```bash
-pip install -e ./harness
-
-# 提取 4D 观测参考（事件窗参数可自定义）
-harness4d observe video.mp4 --out ws/ref_4d --base-frames 8 --extra-frames 6
-
-# 评测前运行静态防泄露与契约校验
-python meta-harness/tools/validate_candidate.py \
-  --target harness/src --target harness/prompts \
-  --forbidden meta-harness/examples/mvoik4d_from_minibvb/forbidden_references.yaml
-```
+安装、离线验证、视频运行与校验/门控命令见 [QUICKSTART.md](./QUICKSTART.md)（详细文档见 [`harness/README.md`](./harness/README.md) 与 [`meta-harness/README.md`](./meta-harness/README.md)）。
 
 ## 开源协议
 
