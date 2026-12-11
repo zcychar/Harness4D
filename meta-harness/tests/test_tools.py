@@ -133,3 +133,16 @@ def test_gate_uses_finite_pairs_and_full_precision_for_decisions():
         assert result["recommendation"] == "rollback"
     tiny_regression = {"a": {"loss": 0.0000001}, "b": {"loss": 0.0000001}}
     assert gate.evaluate_gate(parent, tiny_regression, strict)["recommendation"] == "rollback"
+
+
+def test_frozen_cohort_counts_shared_omissions_and_flags_substitutions():
+    gate = _load_tool("gate")
+    policy = gate.GatePolicy(primary_metrics=(gate.PrimaryMetric("score", "higher"),), min_paired_coverage=1.0)
+    parent = {"a": {"score": 1}, "unexpected": {"score": 1}}
+    candidate = {"a": {"score": 2}, "unexpected": {"score": 3}}
+    result = gate.evaluate_gate(parent, candidate, policy, expected_cases=["a", "missing"])
+    assert result["recommendation"] == "rollback"
+    assert result["metrics"]["score"]["coverage"] == "1/2"
+    assert result["metrics"]["score"]["candidate_mean"] == 2
+    assert result["violations"][0]["unexpected_cases"] == ["unexpected"]
+    assert result["violations"][1]["unpaired_cases"] == ["missing"]

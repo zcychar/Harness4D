@@ -4,7 +4,7 @@
 
 [![arXiv](https://img.shields.io/badge/arXiv-2612.08678-b31b1b.svg)](https://arxiv.org/abs/2612.08678)
 
-[论文原文](https://arxiv.org/abs/2612.08678) · [Quickstart](./QUICKSTART.md) · [English README](./README.md) · [`MVOIK-4D` 演化样例](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md)
+[论文原文](https://arxiv.org/abs/2612.08678) · [Quickstart](./QUICKSTART.md) · [English README](./README.md) · [`MVOIK-4D` 演化样例](./meta-harness/examples/mvoik4d_from_minibvb/LINEAGE.md) · [Core-20 回放评测](./meta-harness/examples/mvoik4d_from_minibvb/evaluation/README.md)
 
 ## 概览
 

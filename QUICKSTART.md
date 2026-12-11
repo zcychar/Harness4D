@@ -35,4 +35,6 @@ python meta-harness/tools/gate.py \
   --policy meta-harness/examples/mvoik4d_from_minibvb/gate_policy.yaml
 ```
 
+For the archived Core-20 cohort, add `--cohort meta-harness/examples/mvoik4d_from_minibvb/evaluation/core20.json` to the gate command. To reproduce the published replay scores, follow the [Core-20 evaluation](./meta-harness/examples/mvoik4d_from_minibvb/evaluation/README.md).
+
 For full reference documentation, see [`harness/README.md`](./harness/README.md) and [`meta-harness/README.md`](./meta-harness/README.md).

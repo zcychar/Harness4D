@@ -15,7 +15,7 @@ On the same 20 scenes, the gated replay improved Deform in six scenes, tied in t
 
 **Aggregation.** Each round weights the four views and 20 scenes equally. The table gives the mean and sample standard deviation of the three round means. For the scene counts, the script averages all twelve matched view-round differences within each scene before taking its sign. One scene remains one observation for that comparison.
 
-Run from the repository root to reproduce the table from the [960 per-view records](./judge_scores.csv).
+The script checks the [frozen scene list](./core20.json), all four views, and matched seeds across methods. Run from the repository root to reproduce the table from the [960 per-view records](./judge_scores.csv).
 
 ```bash
 python meta-harness/examples/mvoik4d_from_minibvb/evaluation/summarize.py

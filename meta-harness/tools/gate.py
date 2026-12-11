@@ -102,7 +102,13 @@ def _numeric_map(cases: dict[str, dict[str, Any]], metric: str) -> dict[str, flo
     return out
 
 
-def evaluate_gate(parent_record: dict[str, Any], candidate_record: dict[str, Any], policy: GatePolicy) -> dict[str, Any]:
+def evaluate_gate(
+    parent_record: dict[str, Any],
+    candidate_record: dict[str, Any],
+    policy: GatePolicy,
+    *,
+    expected_cases: list[str] | None = None,
+) -> dict[str, Any]:
     """Evaluate paired per-case records (`{"cases": {id: {metric: float}}}`) under `policy`."""
     p_cases = parent_record.get("cases", parent_record)
     c_cases = candidate_record.get("cases", candidate_record)
@@ -113,13 +119,25 @@ def evaluate_gate(parent_record: dict[str, Any], candidate_record: dict[str, Any
 
     metrics: dict[str, dict[str, Any]] = {}
     cohort = set(p_cases) | set(c_cases)
-    total_cases = len(cohort)
     violations: list[dict[str, Any]] = []
+    if expected_cases is not None:
+        if (
+            not isinstance(expected_cases, list)
+            or not expected_cases
+            or not all(isinstance(case, str) and case.strip() for case in expected_cases)
+            or len(set(expected_cases)) != len(expected_cases)
+        ):
+            raise ValueError("Expected a non-empty JSON list of unique scene IDs")
+        unexpected = sorted(cohort.difference(expected_cases))
+        if unexpected:
+            violations.append({"reason": "cases outside the frozen cohort", "unexpected_cases": unexpected})
+        cohort = set(expected_cases)
+    total_cases = len(cohort)
     mean_deltas: dict[str, float] = {}
     for idx, (metric, direction) in enumerate(sorted(directions.items())):
         p_map = _numeric_map(p_cases, metric)
         c_map = _numeric_map(c_cases, metric)
-        shared = sorted(set(p_map) & set(c_map))
+        shared = sorted(cohort.intersection(p_map, c_map))
         if not shared:
             continue
         if len(shared) / total_cases < policy.min_paired_coverage:
@@ -191,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--parent", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--policy", type=Path, required=True)
+    parser.add_argument("--cohort", type=Path, help="Frozen JSON list of expected case IDs")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -198,6 +217,7 @@ def main(argv: list[str] | None = None) -> int:
         json.loads(args.parent.read_text(encoding="utf-8")),
         json.loads(args.candidate.read_text(encoding="utf-8")),
         load_policy(args.policy),
+        expected_cases=json.loads(args.cohort.read_text(encoding="utf-8")) if args.cohort else None,
     )
     rendered = json.dumps(result, indent=2) + "\n"
     if args.out:

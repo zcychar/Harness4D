@@ -1,0 +1,22 @@
+[
+  "0000_cut_apple_1",
+  "0001_cut_banana_1",
+  "0004_brick_fall_1",
+  "0005_brick_fall_2",
+  "0010_peel_pear_1",
+  "0014_press_ball_1",
+  "0016_press_toy_1",
+  "0020_shuffle_1",
+  "0021_shuffle_2",
+  "0028_cup_cover_object",
+  "0029_cups_uncover_object",
+  "0043_cups_move_uncover_object",
+  "0051_box_open_1",
+  "0052_box_open_5",
+  "0053_book_open_1",
+  "0062_folder_open_1",
+  "0073_box_in_box_rotate_1",
+  "0083_put_toy_in_box_1",
+  "0089_orange_swing_1",
+  "0097_minion_in_box_turn_1"
+]

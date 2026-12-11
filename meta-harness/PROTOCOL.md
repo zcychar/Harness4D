@@ -56,7 +56,7 @@ Record every finished experiment with paired statistics (`tools/gate.py`): absol
 | `distill` | Converts a multi-step external workaround or post-hoc patch stack into a simpler inner-loop observation or verifier signal. | Yes (replaces hacks) |
 | `prune` | Improves a narrow subset via category-specific, object-specific, or dataset-specific assumptions that inflate complexity. | No (kept out of core) |
 
-For a frozen evaluation cohort, include every scheduled case ID in both input records. Use an empty metric row for a failed run. The reference policy requires `min_paired_coverage: 1.0` for each configured metric. The denominator is the union of case IDs in the two records. Cases omitted from both records are invisible to the tool. Other policies can set a lower fraction for exploratory comparisons. Policies that omit this field retain the shared-case decision rule.
+For a frozen evaluation cohort, include every scheduled case ID in both input records. Use an empty metric row for a failed run. The reference policy requires `min_paired_coverage: 1.0` for each configured metric. Pass a frozen JSON list of scene IDs with `--cohort` to count scenes omitted by both runs and flag unexpected IDs. Without a manifest the denominator is the union of case IDs in the two records. Other policies can set a lower fraction for exploratory comparisons. Policies that omit this field retain the shared-case decision rule.
 
 Two habits compound over many rounds:
 1. **Keep failed branches forever.** Rolled-back and pruned entries stay in `evolution_summary.jsonl` and `reports/` so neither humans nor coding-agent proposers repeat dead ends without first eliminating the root cause.

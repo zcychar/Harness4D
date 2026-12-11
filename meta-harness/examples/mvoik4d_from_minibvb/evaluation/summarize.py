@@ -1,6 +1,7 @@
 """Recompute the Core-20 replay table from per-view judge scores (Python standard library)."""
 
 import csv
+import json
 from collections import defaultdict
 from pathlib import Path
 from statistics import mean, stdev
@@ -8,20 +9,28 @@ from statistics import mean, stdev
 
 def read_scores(path):
     scores = defaultdict(dict)
+    paired_seeds = {}
     with path.open(newline="", encoding="utf-8") as stream:
         for row in csv.DictReader(stream):
             key = row["scene"], int(row["round"]), int(row["view"])
             method = row["method"]
+            scene, run, _ = key
+            seed = int(row["seed"])
+            if paired_seeds.setdefault((scene, run), seed) != seed:
+                raise ValueError(f"Unmatched judge seeds for {scene}, round {run}")
             values = int(row["relation"]), int(row["deform"])
             if key in scores[method] or any(value < 0 or value > 10 for value in values):
                 raise ValueError(f"Invalid or duplicate score for {method}, {key}")
             scores[method][key] = values
 
-    scenes = {scene for method in scores.values() for scene, _, _ in method}
+    scenes = set(json.loads(path.with_name("core20.json").read_text(encoding="utf-8")))
     expected = {(scene, run, view) for scene in scenes for run in range(1, 4) for view in range(4)}
     methods = {"mini_bvb", "aha_3d", "frozen_v2", "gated_replay"}
     if set(scores) != methods or len(scenes) != 20 or any(set(scores[m]) != expected for m in methods):
         raise ValueError("Expected four methods on the same 20 scenes, three rounds and four views")
+    for scene in scenes:
+        if len({paired_seeds[scene, run] for run in range(1, 4)}) != 3:
+            raise ValueError(f"Repeated judge seed across rounds for {scene}")
     return scores, sorted(scenes)
 
 
