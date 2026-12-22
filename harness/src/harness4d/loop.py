@@ -367,6 +367,7 @@ def run_episode(
                         probes = interaction.get("probes", [])
                         last_grip_passed = (
                             not interaction.get("unobserved")
+                            and not interaction.get("pickup", {}).get("blocked")
                             and all(p["held"] and p.get("moving", {}).get("held", False) for p in probes)
                             and interaction.get("expected", 0) == interaction.get("paired", 0)
                         )

@@ -570,3 +570,54 @@ def test_visible_audit_rejects_nonfinite_thresholds(tmp_path):
     contract = dict(groups=[["body"], ["left", "right"]], grasps=[["body", "left", "right"]], windows=[[6, 7, 8]])
     with pytest.raises(ValueError, match="volume limit"):
         validate_pickup(path, tmp_path / "out", contract, overlap_limit_mm3=float("nan"))
+
+
+def test_seating_needs_closing_before_motion_not_only_an_initial_gap():
+    from harness4d.check import _seat_timing
+
+    p = np.zeros((6, 3, 3))
+    p[:, 1, 0] = -2
+    p[:, 2, 0] = 2
+    p[4:, :, 2] += 3
+    rot = np.broadcast_to(np.eye(3), (6, 3, 3, 3))
+    near = np.tile(np.arange(6) >= 2, (2, 1))
+    r = dict(started_open=True, first=3, rate=100, peak=5, reference_mm=p[:, 0].copy())
+    assert not _seat_timing(r, p, rot, near)["both_before_lift"]
+    p[2:, 1, 0] += 0.3
+    p[2:, 2, 0] -= 0.3
+    t = _seat_timing(r, p, rot, near)
+    assert t["both_before_lift"] and t["carry_both"] == 3 and t["lead_ms"] == 20.0
+    assert not _seat_timing(dict(r, started_open=False), p, rot, near)["both_before_lift"]
+    near[1, 3] = False
+    assert not _seat_timing(r, p, rot, near)["both_before_lift"]
+    near[1, 3] = True
+    p[1, 0, 2] = 4.0
+    assert not _seat_timing(r, p, rot, near)["both_before_lift"]
+
+
+def test_summary_separates_verified_transfer_from_open_pickup():
+    from harness4d.check import _summarize_pickup
+
+    row = dict(
+        grasp=0,
+        status="evaluated",
+        started_open=False,
+        verified_transport=True,
+        seated_pickup=None,
+        max_drift_mm=1.0,
+        passed=True,
+        contact_volume=dict(complete=True, clear=True),
+    )
+    r = dict(records=[row], settings=dict(rate=240))
+    q = _summarize_pickup(r)
+    assert q["seated"] == 0 and q["transfers"] == 1 and not q["blocked"]
+    row.update(started_open=True, seated_pickup=False)
+    assert _summarize_pickup(r)["blocked"]
+    row["contact_volume"] = dict(complete=False)
+    row["verified_transport"] = None
+    assert _summarize_pickup(r)["segments"][0]["result"] == "incomplete visible geometry"
+    del row["contact_volume"]
+    no_backend = _summarize_pickup(r)
+    assert not no_backend["blocked"] and not no_backend["transfers"] and not no_backend["seated"]
+    row["passed"] = False
+    assert _summarize_pickup(r)["blocked"]

@@ -364,6 +364,31 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
             )
         else:
             lines.append("- No continuous sweep backend. Sampled results only.")
+        pickup = info.get("pickup")
+        if pickup:
+            lines += [
+                "### Free motion from support",
+                f"- Full environment at {pickup['rate']} Hz. Only the payload is dynamic. "
+                f"Testable segments: {pickup['evaluated']}/{pickup['total']}. "
+                f"Clear transfers: {pickup['transfers']}. Open, seated before lift and transported: "
+                f"{pickup['seated']}/{pickup['open_trials']} initially separated segments.",
+                "- A fixed or pre-closed tool does not demonstrate pickup. Proximity is not force. "
+                "Unknown geometry cannot certify a transfer.",
+            ]
+            for r in pickup["segments"][:8]:
+                lines.append(
+                    f"- Grip {r['grasp']}, frames {r['span']}, {r['result']}. "
+                    f"Peak drift (mm): {r.get('drift_mm')}. Paired while carrying: {r.get('paired')}. "
+                    f"Above-limit samples [hits, total]: {r.get('overlap')}. Worst obstacle: {r.get('obstacle')}."
+                )
+            if pickup["limit_mm3"] is None:
+                lines.append("Install manifold3d for sampled solid checks. All measured poses remain uncertified.")
+            else:
+                lines.append(f"Volume limit per pair: {pickup['limit_mm3']} mm³. See pickup/pickup.json for details.")
+            if pickup["blocked"]:
+                lines.append(
+                    "Inspect the closing stroke, the opposing surfaces and the support before accepting this action."
+                )
     excs = raw_check.get("exceptions", [])
     if excs:
         lines.append("## Physical Exceptions (Top 6)")
@@ -610,6 +635,28 @@ def run_check4d(
         if replay["blend_sha256"] != blend_sha:
             raise RuntimeError("Scene changed during verification")
         info = summarize_interactions(replay)
+        if contract.get("grasps"):
+            # Replay the same windows as the subframe audit. No ground plane
+            # is fabricated unless a support level is explicitly supplied.
+            volume = importlib.util.find_spec("manifold3d") is not None
+            level = contract.get("floor_z")
+            if level is not None and (type(level) not in (int, float) or not np.isfinite(level)):
+                raise ValueError("Expected a finite support level")
+            free = validate_pickup(
+                b_path,
+                o_dir / "pickup",
+                dict(groups=contract["groups"], grasps=contract["grasps"], windows=replay["windows"]),
+                rate=240,
+                context=True,
+                floor_z=level,
+                trace=True,
+                overlap_limit_mm3=10.0 if volume else None,
+                blender_bin=paths.blender_bin,
+                timeout=effective_timeout,
+            )
+            if free["blend_sha256"] != blend_sha:
+                raise RuntimeError("Scene changed before the free-motion probe")
+            info["pickup"] = _summarize_pickup(free)
         raw_check["interaction"] = info
         if (
             (info.get("swept") and (info["swept"]["flagged"] or info["swept"]["unknown"]))
@@ -618,6 +665,7 @@ def run_check4d(
             or info["unobserved"]
             or info["held"] < len(info["probes"])
             or info["followed"] < len(info["probes"])
+            or info.get("pickup", {}).get("blocked")
         ):
             if raw_check.get("status") == "clean":
                 raw_check["status"] = "needs_refinement"
@@ -880,6 +928,103 @@ def propose_articulated_grip(
     )
 
 
+def _summarize_pickup(report):
+    """Separate absent evidence, mid-grasp transport and a witnessed lift."""
+    rows = []
+    blocked = False
+    for r in report["records"]:
+        d = dict(
+            grasp=r["grasp"],
+            span=[r.get("start"), r.get("end")],
+            result=r.get("reason", r["status"]),
+            evaluated=r["status"] == "evaluated",
+        )
+        rows.append(d)
+        if not d["evaluated"]:
+            blocked |= r["status"] == "driver_mismatch"
+            continue
+        v = r.get("contact_volume", {})
+        s = v.get("seating") or {}
+        d.update(
+            drift_mm=round(r["max_drift_mm"], 3),
+            open_start=r["started_open"],
+            seat_before_lift=s.get("both_before_lift"),
+            transfer=r.get("verified_transport"),
+            pickup=r.get("seated_pickup"),
+        )
+        if s:
+            d.update(paired=[s["carry_both"], s["carry_samples"]], lead_ms=s["lead_ms"])
+        if v.get("measured_pairs"):
+            culprit = max(v["pairs"], key=lambda t: t["peak_mm3"])
+            d["overlap"] = [v["above"], v["samples"]]
+            if culprit["peak_mm3"] > 0:
+                d["obstacle"] = dict(
+                    mesh=culprit["actor"], volume_mm3=round(culprit["peak_mm3"], 3), sample=culprit["peak_step"]
+                )
+        if not v.get("complete"):
+            d["result"] = "incomplete visible geometry" if v else "volume backend unavailable"
+        elif r["started_open"] and not s.get("aperture_moved"):
+            d["result"] = "no closing stroke"
+        elif r["started_open"] and not s.get("both_before_lift"):
+            d["result"] = "no bilateral seat before lift"
+        elif not v["clear"]:
+            d["result"] = "penetration during free motion"
+        elif not r["passed"]:
+            d["result"] = "load missed target"
+        else:
+            d["result"] = "pickup verified" if d["pickup"] else "transfer only, no pickup observed"
+        # Missing optional host software is not a scene defect that an agent can fix.
+        # Still reject a failed pose, and never count unmeasured volume as a pass.
+        blocked |= not r["passed"] or bool(v and not (d["pickup"] if d["open_start"] else d["transfer"]))
+    return dict(
+        rate=report["settings"]["rate"],
+        limit_mm3=report["settings"].get("overlap_limit_mm3"),
+        total=len(rows),
+        evaluated=sum(d["evaluated"] for d in rows),
+        open_trials=sum(bool(d.get("open_start")) for d in rows),
+        seated=sum(bool(d.get("pickup")) for d in rows),
+        transfers=sum(bool(d.get("transfer")) for d in rows),
+        blocked=blocked,
+        segments=rows,
+    )
+
+
+def _seat_timing(row, pos, rot, near):
+    """Use actual mesh proximity, relative jaw motion and the earlier of observed/planned lift."""
+    both = np.all(near, axis=0)
+    start = row["first"]
+    shifted = pos[:, 0, 2] - pos[0, 0, 2]
+    planned = np.asarray(row["reference_mm"])[:, 2]
+    # A moving target cannot postpone the instant by which the grasp must seat.
+    up = np.flatnonzero(np.maximum(shifted, planned - planned[0]) > 2.0)
+    lift = int(up[0]) if len(up) else None
+    steps = np.flatnonzero(both)
+    seat = int(steps[0]) if len(steps) else None
+    # Subtract the rigid motion of the tool as a whole. A fixed aperture
+    # sliding over the load does not demonstrate closure, even if gaps shrink.
+    basis = rot[:, 1].transpose(0, 2, 1)
+    relative = (basis @ (pos[:, 2] - pos[:, 1])[..., None])[..., 0]
+    orientation = basis @ rot[:, 2]
+    delta = np.linalg.norm(relative - relative[0], axis=1)
+    turn = np.linalg.norm(orientation - orientation[0], axis=(1, 2))
+    changed = (delta > 0.02) | (turn > 0.001)
+    open_start = bool(row["started_open"] and not near[:, 0].any())
+    closed_before = bool(lift is not None and open_start and np.any(both[:lift] & changed[:lift]))
+    # The same opposed geometry must still be in range immediately before lift.
+    ready = bool(closed_before and lift > 0 and both[lift - 1])
+    return dict(
+        open_start=open_start,
+        aperture_moved=bool(changed.any()),
+        both_before_lift=ready,
+        first_both_step=seat,
+        lift_step=lift,
+        lead_ms=1000 * (lift - seat) / row["rate"] if seat is not None and lift is not None else None,
+        carry_both=int(both[start:].sum()),
+        carry_samples=len(both) - start,
+        paired_at_peak=bool(both[row["peak"]]),
+    )
+
+
 def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     """Audit the actual payload pose against every other actor, including any support.
 
@@ -928,6 +1073,10 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     peak = np.zeros(len(poses))
     first = row["first"]
     thresholded = np.zeros((3, len(poses)), bool)
+    timing = "reference_mm" in row and "started_open" in row
+    near = np.zeros((2, len(poses)), bool)
+    # Combined collision skins of two 0.15 mm meshes, plus 0.01 mm numeric tolerance.
+    reach = 0.31
     payload = body(0)
     if not valid(payload):
         unknown.append(names[0])
@@ -952,7 +1101,8 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
                     xyz = vertices if fixed else vertices @ rot[step, index].swapaxes(1, 2) + pos[step, index, None, :]
                     local = (xyz - pos[step, 0, None, :]) @ rot[step, 0]
                     overlap = np.minimum(obj.max(0), local.max(1)) - np.maximum(obj.min(0), local.min(1))
-                    for t in indices[step][(overlap > 0).all(axis=1)]:
+                    proximity = timing and index <= 2
+                    for t in indices[step][(overlap >= (-reach if proximity else 0.0)).all(axis=1)]:
                         basis = rot[t, 0].T
                         delta = -pos[t, 0] if fixed else pos[t, index] - pos[t, 0]
                         relative = np.column_stack([basis if fixed else basis @ rot[t, index], basis @ delta])
@@ -966,6 +1116,12 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
                             valid_pair = False
                             break
                         samples[t] = max(volume, 0.0)
+                        if proximity and volume <= limit:
+                            distance = payload.min_gap(obstacle.transform(relative), reach + 0.01)
+                            if not np.isfinite(distance) or distance < 0:
+                                valid_pair = False
+                                break
+                            near[index - 1, t] = distance <= reach
                     if not valid_pair:
                         break
             except md.ManifoldError:
@@ -988,8 +1144,11 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
                 )
             )
     complete = not unknown and len(observed) == len(names) - 1
+    measured = timing and not any(n in unknown for n in names[:3])
     return dict(
         method="sampled_visible_volume",
+        seating=_seat_timing(row, pos, rot, near) if measured else None,
+        reach_mm=reach,
         limit_mm3=limit,
         samples=len(poses),
         carry_samples=len(poses) - first,
@@ -1033,7 +1192,8 @@ def validate_pickup(
     Supply overlap_limit_mm3 to audit the free object's actual contact volumes
     using optional manifold3d. The original pose verdict is preserved as passed.
     verified_transport requires a full, collision-checked environment.
-    verified_pickup additionally requires observable approach from an open grasp.
+    verified_pickup additionally requires initial separation of the jaws from the load.
+    seated_pickup also requires observed closure and proximity on both sides before lift.
     This covers sampled instants only and does not prove continuous separation.
     """
     groups = contract.get("groups", [])
@@ -1104,7 +1264,7 @@ def validate_pickup(
         result = json.loads(report.read_text())
         if overlap_limit_mm3 is not None:
             for row in result["records"]:
-                row["verified_transport"] = row["verified_pickup"] = None
+                row["verified_transport"] = row["verified_pickup"] = row["seated_pickup"] = None
                 if "contact_surfaces" in row:
                     stats = _pickup_overlap(row, overlap_limit_mm3)
                     row["contact_volume"] = stats
@@ -1112,6 +1272,9 @@ def validate_pickup(
                         row["verified_transport"] = bool(row["passed"] and stats["clear"])
                         if row["started_open"]:
                             row["verified_pickup"] = row["verified_transport"]
+                            seating = stats["seating"]
+                            if seating is not None:
+                                row["seated_pickup"] = bool(row["verified_pickup"] and seating["both_before_lift"])
                     row.pop("contact_surfaces")
                     if not trace:
                         row.pop("poses")
