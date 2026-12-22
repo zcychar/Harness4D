@@ -1087,6 +1087,339 @@ def _pad_offset(body, pad, other, measure, tolerance):
     return min(solutions, key=np.linalg.norm, default=np.zeros(3))
 
 
+def _unit(v):
+    length = np.linalg.norm(v)
+    if length < 1e-8:
+        raise ValueError("Ambiguous closing axis")
+    return v / length
+
+
+def _turn(axis, angle):
+    x, y, z = axis
+    cross = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    return np.eye(3) + np.sin(angle) * cross + (1 - np.cos(angle)) * (cross @ cross)
+
+
+def _rigid(rotation, origin, shift):
+    t = np.eye(4)
+    t[:3, :3] = rotation
+    t[:3, 3] = origin + shift - rotation @ origin
+    return t
+
+
+def _apply_pose(t, points):
+    return points @ t[:3, :3].T + t[:3, 3]
+
+
+def _hinge_model(parts, pair, up):
+    """Find a shared pivot from the mid-plane, partition the two mechanical links."""
+    a, b = [parts[n] for n in pair]
+    span = b.center - a.center
+    close = _unit(span - up * np.dot(span, up))
+    mid = (a.center + b.center) / 2
+    rest = [n for n in parts if n not in pair]
+
+    # A pivot must lie above the pads, near the closure mid-plane. Prefer central pins to long links.
+    def cost(n):
+        v = parts[n]
+        delta = v.center - mid
+        return (abs(np.dot(delta, close)) + 0.4 * v.size) / max(1.0e-8, np.dot(delta, up))
+
+    pivots = [n for n in rest if np.dot(parts[n].center - mid, up) > 0]
+    if not pivots:
+        raise ValueError("Cannot locate hinge")
+    pin = min(pivots, key=cost)
+    center = parts[pin].center
+    pivot = center - close * np.dot(center - mid, close)
+    # Infer the line of rotation in the approach plane.
+    axis = _unit(np.cross(up, close))
+    sides = [[pair[0]], [pair[1]]]
+    costs = {}
+    for name in rest:
+        if name == pin:
+            continue
+        v = parts[name].xyz
+        # Assign by the nearest vertex to the two contact surfaces, not by mesh order.
+        dist = [min(t.tree().find_nearest(x)[3] for x in v) for t in (a, b)]
+        costs[name] = dist[0] - dist[1]
+    if len(costs) == 2:
+        # Matching is one-to-one when the only extra members are a pair of arms.
+        for side, name in enumerate(sorted(costs, key=costs.get)):
+            sides[side].append(name)
+    else:
+        for name, difference in costs.items():
+            sides[int(difference > 0)].append(name)
+    return pivot, axis, close, sides, pin
+
+
+def _fit_pinch(body, parts, pair, up, depth, gap, compliance=0.0, swivel=False):
+    """Solve opposing contact via bounded hinge rotations at one candidate axial depth.
+    Search the exterior branch only. Never reshape the payload or enlarge collision geometry.
+    """
+    pivot, axis, close, links, pin = _hinge_model(parts, pair, up)
+    center = body.center
+    height = np.ptp(body.xyz @ up)
+    top = max((body.xyz - center) @ up)
+    mid = np.mean([parts[n].center for n in pair], 0)
+    long_pad = min(parts[n].size for n in pair) > body.size
+    if long_pad:
+        # A spring bridge allows small lateral flex at the link attachments.
+        tip = np.mean([parts[n].xyz[np.argmin(parts[n].xyz @ up)] for n in pair], 0)
+        shift = close * np.dot(center - mid, close) + up * (top - depth * height - (tip - center) @ up)
+    else:
+        shift = center - mid + up * (top - depth * height)
+        # Opening a pivoted arm also lifts its tip. Couple pivot elevation to opening angle.
+        lever = max((pivot - mid) @ up, 1e-8)
+        span = np.ptp(body.xyz @ close)
+        opening = np.clip((0.43 * span) / lever, 0, 0.82)
+        shift -= up * lever * (1 - np.sqrt(1 - opening * opening))
+    if np.linalg.norm(shift) > 0.65 * body.size:
+        return None
+    trans = {pin: _rigid(np.eye(3), pivot, shift)}
+    stats = []
+    for j, link in enumerate(links):
+        pad = parts[link[0]]
+        sign = 2 * j - 1
+        reach = (pivot - pad.center) @ up
+        if reach <= 0:
+            return None
+
+        def pose(angle):
+            rot = _turn(axis, -sign * angle * (1 - compliance))
+            link_pose = _rigid(rot, pivot, shift + sign * close * angle * reach * compliance)
+            if swivel:
+                # A self-aligning shoe swivels about its own center. The lever stays on its pin.
+                return link_pose @ _rigid(rot.T, pad.center, np.zeros(3))
+            return link_pose
+
+        def hits(angle):
+            pts = _apply_pose(pose(angle), pad.xyz)
+            return BVHTree.FromPolygons(pts.tolist(), pad.faces, all_triangles=True).overlap(body.tree())
+
+        hi = 0.98 if not long_pad else 0.065
+        if hits(hi):
+            return None
+        # Approach from the exterior; stop at the first wall, including thin skins.
+        for lo in np.linspace(hi, -0.32 if not long_pad else -0.065, 141)[1:]:
+            if hits(lo):
+                break
+            hi = lo
+        else:
+            return None
+        for _ in range(16):
+            m = (lo + hi) / 2
+            if hits(m):
+                lo = m
+            else:
+                hi = m
+        # Account for lever arm at the *actual* surface contact, rather than its centroid.
+        contact = hits(lo)[0][0]
+        point = pad.xyz[pad.faces[contact]].mean(0)
+        arm = max(0.2 * reach, abs((point - pivot) @ up) * (1 - compliance) + reach * compliance)
+        angle = hi + gap / arm
+        t = pose(angle)
+        if hits(angle):
+            return None
+        trans[link[0]] = t
+        for name in link[1:]:
+            trans[name] = _rigid(
+                _turn(axis, -sign * angle * (1 - compliance)), pivot, shift + sign * close * angle * reach * compliance
+            )
+        tip = _apply_pose(t, pad.xyz)
+        nearest = min((body.tree().find_nearest(x)[3], i) for i, x in enumerate(tip))[1]
+        point = pad.xyz[nearest]
+        stats.append(
+            dict(
+                angle_deg=float(np.degrees(-sign * angle * (1 - compliance))),
+                point=_apply_pose(t, point).tolist(),
+                swivel=swivel,
+                link=link,
+                flex=float(angle * reach * compliance),
+            )
+        )
+    return trans, dict(
+        pivot=(pivot + shift).tolist(),
+        axis=axis.tolist(),
+        pin=pin,
+        contacts=stats,
+        offset=shift.tolist(),
+        depth=depth,
+        compliance=compliance,
+    )
+
+
+def _lift_path(snapshot, units, steps=36, travel=0.03, carry=0.0):
+    """Standardized stop-to-stop lift from rest. No warm start, spring, or binding constraint."""
+    path = []
+    for t in np.linspace(0, 1, steps + 1):
+
+        def ramp(t):
+            return (10 - 15 * t + 6 * t * t) * t**3
+
+        h = ramp(min(1.0, t * 2) if carry else t)
+        offset = np.array([carry * ramp(max(0.0, t * 2 - 1)), 0.0, travel * h]) / units
+        path.append([(p.mean(0) + offset, np.eye(3)) for p, _ in snapshot])
+    return path
+
+
+def _grip_options(scene, contract, units):
+    """Generate poses on a single median observation per declaration, never on a motion score."""
+    graph = bpy.context.evaluated_depsgraph_get()
+    plans = []
+    for grip, window in zip(contract["grasps"], contract["windows"], strict=True):
+        if not window:
+            plans.append([])
+            continue
+        body, left, right = grip
+        names = next(g for g in contract["groups"] if left in g)
+        if right not in names or body in names:
+            raise ValueError("Expected a distinct two-link assembly")
+        anchor = sorted(window)[len(window) // 2]
+        scene.frame_set(anchor)
+        v = _Surface(scene.objects[body], graph)
+        parts = {n: _Surface(scene.objects[n], graph) for n in names}
+        up = _unit(-np.asarray(scene.gravity))
+        long_pad = min(parts[n].size for n in (left, right)) > v.size
+        options = []
+        for depth in (0.075, 0.17, 0.27, 0.38, 0.54):
+            for flex, swivel in [(0.0, False), (0.8, False)] if long_pad else [(0.0, False), (0.0, True)]:
+                for margin in (0.000045, 0.00012, 0.00019):
+                    fit = _fit_pinch(v, parts, (left, right), up, depth, margin / units, flex, swivel)
+                    if fit is None:
+                        continue
+                    transforms, info = fit
+                    state = [v.snapshot()] + [
+                        (_apply_pose(transforms[n], parts[n].xyz), parts[n].faces) for n in (left, right)
+                    ]
+                    # Require resolvable physical contacts, and check the rest of the linkage as well.
+                    interfering = []
+                    for n, obj in parts.items():
+                        if n in (left, right):
+                            continue
+                        pts = _apply_pose(transforms[n], obj.xyz)
+                        if BVHTree.FromPolygons(pts.tolist(), obj.faces, all_triangles=True).overlap(v.tree()):
+                            interfering.append(n)
+                    info.update(anchor=anchor, gap_mm=margin * 1000, interfering=interfering)
+                    options.append((info, transforms, state))
+        plans.append(options)
+    return plans
+
+
+def _screen_grips(plans, units):
+    """Independent slow closure validation. No source-view or evaluation-window scores used."""
+    records = []
+    for options in plans:
+        scores = []
+        for info, transforms, state in options:
+            path = _lift_path(state, units, steps=24, travel=0.02)
+            score = _hold_probe(state, units, path)["max_drift_mm"]
+            entry = dict(info=info, transforms={n: t.tolist() for n, t in transforms.items()}, drift=score)
+            scores.append(entry)
+        records.append(scores)
+    return records
+
+
+def _pose_corr(names, body, reference, selected):
+    """An authored rigid assembly is carried in the coordinate frame of the contact patch.
+    Measure the target pose, but never author keys, constraints, or forces on it.
+    """
+    now = np.array(body.matrix_world)
+    rel = now @ np.linalg.inv(reference[None])
+    if not np.allclose(rel[:3, :3].T @ rel[:3, :3], np.eye(3), atol=1e-4):
+        raise ValueError("Nonrigid contact frame")
+    return {n: rel @ np.array(selected["transforms"][n]) @ reference[n] for n in names}
+
+
+def _pick_grip(options):
+    admitted = [s for s in options if s["drift"] <= 2 and not s["info"]["interfering"]]
+
+    def penalty(s):
+        info = s["info"]
+        angle = sum(abs(d["angle_deg"]) for d in info["contacts"])
+        return s["drift"] + 0.015 * angle + 20 * np.linalg.norm(info["offset"])
+
+    return min(admitted, key=penalty, default=None)
+
+
+def _move_links(scene, contract, records):
+    """Write a copy of the actuator tracks. Preserve every unrelated object's own animation."""
+    graph = bpy.context.evaluated_depsgraph_get()
+    lo, hi = scene.frame_start, scene.frame_end
+    schedule = {}
+    report = []
+    for grip, window, options in zip(contract["grasps"], contract["windows"], records, strict=True):
+        body, left, right = grip
+        names = next(g for g in contract["groups"] if left in g)
+        choice = _pick_grip(options)
+        summary = dict(grasp=grip, options=len(options), chosen=choice, frames=0)
+        report.append(summary)
+        if choice is None:
+            summary["reason"] = "no supportable clear linkage"
+            continue
+        scene.frame_set(choice["info"]["anchor"])
+        ref = {n: np.array(scene.objects[n].matrix_world) for n in names}
+        ref[None] = np.array(scene.objects[body].matrix_world)
+        for f in range(max(lo, min(window) - 4), min(hi, max(window) + 4) + 1):
+            near = min(abs(f - g) for g in window)
+            if near > 4:
+                continue
+            scene.frame_set(f)
+            obj = scene.objects[body]
+            target = _pose_corr(names, obj, ref, choice)
+            # Never bridge a transfer where the arm has already left this object.
+            reach = min(
+                np.linalg.norm(target[n][:3, 3] - np.array(scene.objects[n].matrix_world.translation))
+                for n in (left, right)
+            )
+            if reach > _Surface(obj, graph).size * 0.8:
+                continue
+            alpha = (1 + math.cos(near * math.pi / 5)) / 2
+            key = (left, right, f)
+            rank = (near, reach)
+            if key in schedule and schedule[key][0] <= rank:
+                continue
+            schedule[key] = (rank, target, alpha, summary)
+    changes = {}
+    for (_, _, f), (_, target, alpha, summary) in schedule.items():
+        scene.frame_set(f)
+        for n, m in target.items():
+            obj = scene.objects[n]
+            if obj.constraints or obj.parent_type != "OBJECT" or (obj.parent and obj.parent.name in target):
+                raise ValueError("Unsupported constrained or nested actuator")
+            world = obj.matrix_world.lerp(mathutils.Matrix(m), alpha)
+            basis = (
+                world if not obj.parent else (obj.parent.matrix_world @ obj.matrix_parent_inverse).inverted() @ world
+            )
+            changes.setdefault(n, {})[f] = basis
+        summary["frames"] += 1
+    # Sample before writing to preserve original poses outside all contact windows.
+    tracks = {n: [] for n in changes}
+    for f in range(lo, hi + 1):
+        scene.frame_set(f)
+        for n in tracks:
+            obj = scene.objects[n]
+            if obj.delta_location.length > 1e-7:
+                raise ValueError("Bake delta translation before link fitting")
+            tracks[n].append(changes[n].get(f, obj.matrix_basis.copy()))
+    for n, track in tracks.items():
+        obj = scene.objects[n]
+        if obj.animation_data and obj.animation_data.action:
+            obj.animation_data.action = obj.animation_data.action.copy()
+        obj.rotation_mode = "QUATERNION"
+        last = None
+        for f, m in enumerate(track, lo):
+            p, q, scale = m.decompose()
+            if last is not None:
+                q.make_compatible(last)
+            last = q.copy()
+            obj.location = p
+            obj.rotation_quaternion = q
+            obj.keyframe_insert(data_path="location", frame=f)
+            obj.keyframe_insert(data_path="rotation_quaternion", frame=f)
+    scene.frame_set(lo)
+    return report
+
+
 def _moving_probe(scene, graph, grasp, window, units):
     """Sample a contiguous authored hold. Fit each observed transform before running a free payload."""
     frames = sorted(set(window))
@@ -1145,13 +1478,16 @@ def _run_probes(snapshots, grips, windows, scene, graph, units):
     return tests
 
 
-def _hold_probe(snapshot, units, sequence=None):
+def _hold_probe(snapshot, units, sequence=None, trace=None):
     """Isolated gravity test, no driver on the payload, no ground or stabilizer."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene.render.fps = 48
     bpy.ops.rigidbody.world_add()
     world = scene.rigidbody_world
+    if sequence is not None and len(sequence) > world.point_cache.frame_end:
+        scene.frame_end = len(sequence)
+        world.point_cache.frame_end = len(sequence)
     world.substeps_per_frame = 20
     world.solver_iterations = 40
     world.use_split_impulse = True
@@ -1200,6 +1536,12 @@ def _hold_probe(snapshot, units, sequence=None):
         scene.frame_set(frame)
         obj = actors[0].evaluated_get(bpy.context.evaluated_depsgraph_get())
         positions.append(np.array(obj.matrix_world.translation))
+        if trace is not None:
+            transforms = []
+            for actor in actors:
+                mat = actor.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world
+                transforms.append(dict(xyz=list(mat.translation), quat=list(mat.to_quaternion())))
+            trace.append(transforms)
     reference = positions[0] if sequence is None else np.array([(p[0][0] - origin) * scale for p in sequence])
     drift = np.linalg.norm(np.array(positions) - reference, axis=1) * 100
     return dict(
@@ -1393,9 +1735,33 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
     )
 
 
+def _grip_phase(request, phase):
+    root = request.parent
+    scene = bpy.context.scene
+    contract = json.loads(request.read_text())
+    options = root / "options.json"
+    if phase == "screen":
+        units = scene.unit_settings.scale_length
+        plans = _grip_options(scene, contract, units)
+        scores = _screen_grips(plans, units)
+        options.write_text(json.dumps(scores, allow_nan=False))
+    elif phase == "bake":
+        route = _move_links(scene, contract, json.loads(options.read_text()))
+        (root / "route.json").write_text(json.dumps(route, allow_nan=False))
+        dest = root / "result.blend"
+        if dest.resolve() == Path(bpy.data.filepath).resolve():
+            raise ValueError("Cannot overwrite parent")
+        bpy.ops.wm.save_as_mainfile(filepath=str(dest.resolve()), compress=True, copy=True)
+    else:
+        raise ValueError("Unknown grip operation")
+
+
 if __name__ == "__main__":
-    request = _parse_cli_args().get("interaction-request")
-    if request:
+    cli = _parse_cli_args()
+    request = cli.get("interaction-request")
+    if cli.get("grip-request"):
+        _grip_phase(Path(cli["grip-request"]), cli.get("phase"))
+    elif request:
         path = Path(request)
         data = json.loads(path.read_text())
         result = _replay(bpy.context.scene, out_dir=path.parent, **data)

@@ -58,3 +58,50 @@ def test_clear_endpoints_can_hide_transit(tmp_path, same_group, expected):
     r = _swept_audit(tmp_path, dict(events=[], samples=2, topology_changes=[]))
     assert r["extra_intervals"] == expected
     assert r["endpoint_intersections"] == 0
+
+
+def test_articulation_requires_declared_grasp_and_preserves_input(tmp_path):
+    from harness4d.check import propose_articulated_grip
+
+    path = tmp_path / "result.blend"
+    path.write_bytes(b"saved")
+    with pytest.raises(ValueError, match="separate"):
+        propose_articulated_grip(path, tmp_path, {"grasps": [["a", "b", "c"]]})
+    with pytest.raises(ValueError, match="declared"):
+        propose_articulated_grip(path, tmp_path / "proposal", {"groups": [["a"], ["b", "c"]]})
+    assert path.read_bytes() == b"saved"
+
+
+def test_hinge_and_physics_selection():
+    # Load only the NumPy kernels so this regression also runs outside Blender.
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    tree.body = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name in {"_apply_pose", "_turn", "_rigid", "_lift_path", "_pick_grip"}
+    ]
+    ns = {"np": np}
+    exec(compile(tree, str(f), "exec"), ns)
+    axis = np.array([0.0, 1.0, 0.0])
+    pivot = np.array([4.0, 2.0, -1.0])
+    initial = np.stack([pivot, pivot + axis, pivot + [0.0, 0.0, 1.0]])
+    pose = ns["_rigid"](ns["_turn"](axis, 0.13), pivot, np.zeros(3))
+    out = ns["_apply_pose"](pose, initial)
+    assert np.allclose(out[:2], initial[:2])
+    assert np.isclose(np.linalg.norm(out[-1] - pivot), 1.0)
+    assert not np.allclose(out[-1], initial[-1])
+    info = {"contacts": [{"angle_deg": 6}], "offset": [0.0, 0.0, 0.0], "interfering": []}
+    blocked = {"drift": 0.1, "info": dict(info, interfering=["link"])}
+    unsupported = {"drift": 2.001, "info": info}
+    valid = {"drift": 1.5, "info": info}
+    assert ns["_pick_grip"]([blocked, unsupported]) is None
+    assert ns["_pick_grip"]([valid, blocked, unsupported]) is valid
+    seq = ns["_lift_path"]([(initial, [])], 1.0, steps=60, carry=0.02)
+    assert np.allclose(seq[30][0][0] - seq[0][0][0], [0, 0, 0.03])
+    assert np.allclose(seq[-1][0][0] - seq[0][0][0], [0.02, 0, 0.03])

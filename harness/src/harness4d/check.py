@@ -760,3 +760,76 @@ def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
         probes=data["probes"],
         unobserved=sum(not g for g in data["contacts"]),
     )
+
+
+def propose_articulated_grip(
+    blend_path: str | Path,
+    out_dir: str | Path,
+    contract: dict[str, Any],
+    *,
+    blender_bin: str | None = None,
+    substeps: int = 8,
+    timeout: float = 600.0,
+) -> dict[str, Any]:
+    """Generate an opt-in link correction and verify the saved copy on the parent's windows.
+
+    The contract needs disjoint physical groups and declared (payload, pad, pad) triples.
+    Each gripper needs at least one additional pin/bridge component. Never promote a
+    candidate just because the screening lift worked: inspect the independent report.
+    """
+    path = Path(blend_path).resolve()
+    root = Path(out_dir).resolve()
+    if (root / "result.blend").resolve() == path:
+        raise ValueError("Use a separate output directory")
+    if not contract.get("grasps"):
+        raise ValueError("No declared grasp")
+    options = dict(blender_bin=blender_bin, timeout=timeout)
+    original = run_interaction_pass(path, root / "parent", contract, substeps=substeps, **options)
+    contract = dict(
+        contract, windows=original["windows"], probe_frames={str(p["grasp"]): p["frame"] for p in original["probes"]}
+    )
+    exe = resolve_runtime_paths(blender_bin).blender_bin
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        work = Path(temp)
+        request = work / "contract.json"
+        request.write_text(json.dumps(contract, allow_nan=False))
+        # Bullet destroys the scene in its own process. Reload the untouched input to bake links.
+        for phase in ("screen", "bake"):
+            cmd = [
+                exe,
+                "--background",
+                "--threads",
+                "2",
+                "--factory-startup",
+                "--disable-autoexec",
+                "--python-exit-code",
+                "2",
+                str(path),
+                "--python",
+                str(Path(__file__).with_name("blender_audit.py")),
+                "--",
+                "--grip-request",
+                str(request),
+                "--phase",
+                phase,
+            ]
+            result = subprocess.run(
+                cmd, env=build_headless_blender_env(exe), timeout=timeout, capture_output=True, text=True
+            )
+            if result.returncode:
+                raise RuntimeError(f"Grip {phase} failed: {result.stderr[-1000:]} {result.stdout[-1200:]}")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != original["blend_sha256"]:
+            raise RuntimeError("Parent changed during grip search")
+        for name in ("contract.json", "options.json", "route.json", "result.blend"):
+            (work / name).replace(root / name)
+    verified = run_check4d(
+        root / "result.blend",
+        root / "verify",
+        interaction_contract=contract,
+        interaction_substeps=substeps,
+        no_render=True,
+        **options,
+    )
+    return dict(
+        before=summarize_interactions(original), route=json.loads((root / "route.json").read_text()), after=verified
+    )
