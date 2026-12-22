@@ -950,6 +950,49 @@ def test_transit_requires_consistent_native_evidence(tmp_path):
     assert p.read_bytes() == b"parent"
 
 
+def test_preclosed_requires_complete_unmodified_free_replay(tmp_path):
+    from harness4d.check import _preclosed_windows, prepare_contact_geometry
+
+    roles = ["load", "l", "r"]
+    contract = dict(groups=[["load"], ["l", "r"], ["part"]], grasps=[roles], windows=[[8, 9, 10, 12, 13, 14]])
+    row = dict(
+        grasp=0,
+        interval=1,
+        roles=[*roles, "part"],
+        start=12,
+        end=14,
+        status="evaluated",
+        started_open=False,
+        contact_volume={"complete": True},
+    )
+    settings = dict(contract=contract, rate=240, context=True, floor=0.0)
+    src = dict(settings=settings, context=True, records=[row], blend_sha256="source")
+    assert _preclosed_windows(src, contract, "source") == [dict(grasp=0, interval=1, actors=roles, anchor=12)]
+    for diff in [dict(started_open=True), dict(status="unavailable"), dict(contact_volume={"complete": False})]:
+        assert not _preclosed_windows(dict(src, records=[dict(row, **diff)]), contract, "source")
+    for diff in [dict(roles=roles), dict(start=8), dict(interval=0), dict(synthetic_entry={})]:
+        with pytest.raises(ValueError):
+            _preclosed_windows(dict(src, records=[dict(row, **diff)]), contract, "source")
+    for diff in [dict(floor=None), dict(mount={}), dict(rate=48), dict(context=False), dict(approach={})]:
+        with pytest.raises(ValueError):
+            _preclosed_windows(dict(src, settings=dict(settings, **diff)), contract, "source")
+    with pytest.raises(ValueError, match="Stale"):
+        _preclosed_windows(src, contract, "new")
+    with pytest.raises(ValueError, match="roles or times"):
+        _preclosed_windows(src, dict(contract, windows=[[12, 13, 14]]), "source")
+    path = tmp_path / "sample.blend"
+    path.write_bytes(b"test")
+    for params in [
+        dict(pad_width_ratio=0.6),
+        dict(pad_fit_from=src, pad_width_ratio=1.0),
+        dict(pad_fit_from=src),
+        dict(pad_fit_from=src, transit_from=src, transit_gap_mm=0.2),
+    ]:
+        with pytest.raises(ValueError):
+            prepare_contact_geometry(path, tmp_path / "new", contract, **params)
+    assert path.read_bytes() == b"test"
+
+
 def test_assembly_detour_and_parallel_pad_geometry():
     import ast
     from pathlib import Path

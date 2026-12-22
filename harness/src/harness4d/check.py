@@ -1833,6 +1833,52 @@ def _transit_events(audit, contract):
     return out
 
 
+def _preclosed_windows(trace, contract, digest):
+    """Only use matched original motions. These segments never demonstrate closure."""
+    if trace.get("blend_sha256") != digest:
+        raise ValueError("Stale free-body observation")
+    cfg = trace.get("settings", {})
+    if (
+        not trace.get("context")
+        or not cfg.get("context")
+        or cfg.get("rate") != 240
+        or cfg.get("floor") is None
+        or not np.isfinite(cfg["floor"])
+        or "mount" in cfg
+        or "approach" in cfg
+    ):
+        raise ValueError("Need the original full-environment replay and a declared support")
+    for field in ("groups", "grasps", "windows"):
+        if field not in contract or cfg.get("contract", {}).get(field) != contract[field]:
+            raise ValueError("Pickup roles or times changed")
+    owners = {name: i for i, group in enumerate(contract["groups"]) for name in group}
+    spans = []
+    seen = set()
+    for row in trace["records"]:
+        if row.get("status") != "evaluated" or row.get("started_open") is not False:
+            continue
+        if not row.get("contact_volume", {}).get("complete"):
+            continue
+        i, j = row["grasp"], row["interval"]
+        if i < 0 or i >= len(contract["grasps"]) or (i, j) in seen or "synthetic_entry" in row:
+            raise ValueError("Inconsistent pickup record")
+        seen.add((i, j))
+        names = contract["grasps"][i]
+        if row["roles"][:3] != list(names) or set(row["roles"]) != set(owners):
+            raise ValueError("Missing original collision participants")
+        body, a, b = names
+        if owners[a] != owners[b] or owners[a] == owners[body]:
+            continue
+        indices = np.array(contract["windows"][i])
+        intervals = np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1)
+        if j < 0 or j >= len(intervals) or not len(intervals[j]):
+            raise ValueError("Invalid preclosed interval")
+        if (row["start"], row["end"]) != (intervals[j][0], intervals[j][-1]):
+            raise ValueError("Inconsistent preclosed span")
+        spans.append(dict(grasp=i, interval=j, actors=names, anchor=row["start"]))
+    return spans
+
+
 def prepare_contact_geometry(
     blend_path: str | Path,
     out_dir: str | Path,
@@ -1863,6 +1909,8 @@ def prepare_contact_geometry(
     enclosure_from: dict[str, Any] | None = None,
     transit_from: dict[str, Any] | None = None,
     transit_gap_mm: float | None = None,
+    pad_fit_from: dict[str, Any] | None = None,
+    pad_width_ratio: float | None = None,
 ) -> dict[str, Any]:
     """Prepare an isolated candidate for seam repair or support-aware rigid placement.
 
@@ -1913,6 +1961,12 @@ def prepare_contact_geometry(
     against both target paths. This never establishes pickup or sustained contact.
     Repeat full-scene, tool-only gravity and visible-volume checks before accepting.
 
+    With pad_fit_from, use a matching validate_pickup report to propose
+    contact faces on an initially closed rigid pair. transit_gap_mm sets
+    the clearance. pad_width_ratio optionally sets total tangential reach
+    relative to the smaller wall radius. Recheck the full scene, then
+    validate approach and release independently of the authored playback.
+
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
     """
@@ -1929,7 +1983,33 @@ def prepare_contact_geometry(
     root.mkdir(exist_ok=True, parents=True)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     settings: dict[str, Any] = {"groups": contract["groups"]}
-    if transit_gap_mm is not None and (transit_from is None or not 0.1 <= transit_gap_mm <= 0.30):
+    if pad_width_ratio is not None and (pad_fit_from is None or not 0.2 <= pad_width_ratio <= 0.72):
+        raise ValueError("Use a bounded width for a separate preclosed fit")
+    if pad_fit_from is not None:
+        if (
+            any(
+                x is not None
+                for x in (
+                    transit_from,
+                    enclosure_from,
+                    links_from,
+                    layout_from,
+                    joint_from,
+                    approach_from,
+                    feedback_from,
+                )
+            )
+            or transit_gap_mm is None
+        ):
+            raise ValueError("Fit preclosed pairs independently with a stated clearance")
+        settings.update(
+            pad_fits=_preclosed_windows(pad_fit_from, contract, sha),
+            seat_gap=transit_gap_mm,
+            width_ratio=pad_width_ratio,
+        )
+    if transit_gap_mm is not None and (
+        (transit_from is None and pad_fit_from is None) or not 0.1 <= transit_gap_mm <= 0.30
+    ):
         raise ValueError("Use a bounded pad gap with audited transit evidence")
     if transit_from is not None:
         if any(
@@ -2099,7 +2179,9 @@ def prepare_contact_geometry(
         if not any(r["changed"] for r in records.values()):
             shutil.copyfile(path, work / "result.blend")
         result = dict(
-            operation="transit"
+            operation="contact_fit"
+            if pad_fit_from is not None
+            else "transit"
             if transit_from is not None
             else "confinement"
             if enclosure_from is not None

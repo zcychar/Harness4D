@@ -4458,7 +4458,7 @@ def _actual_gap(body, pad):
     return _interior_edge_distance(body, pad, g) if g > 0 else g
 
 
-def _seat_transit_surfaces(scene, graph, roles, group, f, gap):
+def _seat_transit_surfaces(scene, graph, roles, group, f, gap, width_ratio=None):
     scene.frame_set(f)
     if len(group) != 5:
         return
@@ -4478,10 +4478,17 @@ def _seat_transit_surfaces(scene, graph, roles, group, f, gap):
     origin, basis, order, profiles = rim
     plan = []
     log = []
+    radius = min(float(np.mean(c)) for _, _, c in profiles)
     for o, p, j, (pts, n, c) in zip(pads, links, order, profiles, strict=True):
         original = _actual_gap(U, p) * scale
         if not 0.05 < original < 0.32:
             return
+        width = float(np.ptp(pts[:, 1]))
+        if width_ratio is not None:
+            if width < 0.01:
+                return
+            mid = 0.5 * (pts[:, 1].max() + pts[:, 1].min())
+            pts[:, 1] = (pts[:, 1] - mid) * width_ratio * radius / width
         co, F = _parallel_pad(pts, n, c, gap, j)
         v = (co @ basis.T + origin) / scale
         after = _Surface.fragment(v, slice(None), F)
@@ -4494,7 +4501,16 @@ def _seat_transit_surfaces(scene, graph, roles, group, f, gap):
         if o.data.animation_data or o.data.uv_layers:
             return
         plan.append((o, co, F))
-        log.append(dict(name=o.name, before=float(original), after=float(new), size=len(co)))
+        log.append(
+            dict(
+                name=o.name,
+                before=float(original),
+                after=float(new),
+                size=len(co),
+                initial_width_mm=width,
+                width_mm=float(np.ptp(pts[:, 1])),
+            )
+        )
     for o, x, f in plan:
         geom = bpy.data.meshes.new(o.data.name + " seat")
         geom.from_pydata(x.tolist(), [], f)
@@ -4521,6 +4537,26 @@ def _plan_transit(scene, graph, data):
     return records
 
 
+def _fit_attached_pair(scene, graph, data):
+    """At most one reversible geometry proposal per rigid assembly."""
+    edits = {}
+    for window in data["pad_fits"]:
+        roles = window["actors"]
+        group = next(g for g in data["groups"] if roles[1] in g)
+        if roles[0] in edits or roles[2] not in group:
+            continue
+        try:
+            detail = _seat_transit_surfaces(
+                scene, graph, roles, group, window["anchor"], data["seat_gap"], data["width_ratio"]
+            )
+        except ValueError as exc:
+            edits[roles[0]] = dict(changed=False, reason=str(exc))
+            continue
+        edits[roles[0]] = dict(changed=bool(detail), source=window, pad_adjustments=detail or [])
+    scene.frame_set(scene.frame_start)
+    return edits
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
@@ -4530,7 +4566,9 @@ def _prepare_geometry(request):
         records = _capture_confinement(scene, graph, request.parent, data["observed_enclosures"])
         (request.parent / "enclosures.json").write_text(json.dumps(records))
         return
-    if "transit" in data:
+    if "pad_fits" in data:
+        records = _fit_attached_pair(scene, graph, data)
+    elif "transit" in data:
         records = _plan_transit(scene, graph, data)
     elif "confined_motion" in data:
         records = _apply_confinement(scene, data["confined_motion"])
