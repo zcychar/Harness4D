@@ -744,6 +744,200 @@ def align_source_motion(source_rgb: np.ndarray, rendered_rgb: np.ndarray, start:
     return (frames + 0.5 * np.interp(frames, axis, np.clip(displacement, -bound, bound))).tolist()
 
 
+def _rotating_surface(x, faces):
+    """Fit a separate rotation for each connected surface. Coordinates in mm."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial.transform import Rotation
+
+    row = faces.ravel()
+    col = np.roll(faces, 1, axis=1).ravel()
+    _, labels = connected_components(
+        coo_matrix((np.ones(row.size, dtype=bool), (row, col)), shape=(x.shape[1],) * 2), directed=False
+    )
+    sag = np.zeros(len(x) - 1)
+    pieces = []
+    order = np.argsort(labels, kind="stable")
+    for ids in np.split(order, np.cumsum(np.bincount(labels))[:-1]):
+        p = x[:, ids]
+        c = p.mean(1)
+        u = p - c[:, None]
+        left, _, right = np.linalg.svd(u[:-1].transpose(0, 2, 1) @ u[1:])
+        left[np.linalg.det(left @ right) < 0, :, -1] *= -1
+        matrix = left @ right
+        rot = Rotation.from_matrix(matrix).as_rotvec()
+        residual = u[1:] @ matrix.transpose(0, 2, 1) - u[:-1]
+        speed = np.linalg.norm(rot, axis=1)
+        delta = np.linalg.norm(residual, axis=2).max(1)
+        radius = np.linalg.norm(u, axis=2).max(1)
+        # Linear interpolation of a twice differentiable curve has error <= max |p''| h² / 8.
+        # For a rotating linear residual, |p''| <= radius * angle² + 2 * speed * |residual|.
+        bound = (speed**2 * np.maximum(radius[1:], radius[:-1]) + 2 * speed * delta) / 8
+        sag = np.maximum(sag, bound)
+        pieces.append((ids, c, u[:-1], residual, rot))
+
+    def sample(t, w):
+        if w in (0, 1):
+            return x[t + int(w)]
+        vertices = np.empty_like(x[t])
+        for ids, c, u, residual, rot in pieces:
+            rotation = Rotation.from_rotvec(w * rot[t]).as_matrix()
+            vertices[ids] = (u[t] + w * residual[t]) @ rotation + (1 - w) * c[t] + w * c[t + 1]
+        return vertices
+
+    return sample, sag
+
+
+def _rotation_interval(mesh, at, slack, low, high, depth, stats):
+    """Only return clear if the chord, including curvature allowance, is clear."""
+    import ipctk as ipc
+
+    p, q = at(low)
+    r, s = at(high)
+    guard = slack * (high - low) ** 2 + 1e-7
+    if (np.maximum(p.max(0), r.max(0)) + guard < np.minimum(q.min(0), s.min(0))).any() or (
+        np.maximum(q.max(0), s.max(0)) + guard < np.minimum(p.min(0), r.min(0))
+    ).any():
+        return None
+    a = np.asfortranarray(np.vstack([p, q]))
+    b = np.asfortranarray(np.vstack([r, s]))
+    # CCD alone cannot reject two surfaces which already cross at rest.
+    stats["checks"] += 1
+    if ipc.has_intersections(mesh, a):
+        return {"witness": low}
+    if ipc.has_intersections(mesh, b):
+        return {"witness": high}
+    b -= (r - p).mean(0)
+    if ipc.is_step_collision_free(mesh, a, b, min_distance=float(guard)):
+        return None
+    mid = (low + high) / 2
+    if ipc.has_intersections(mesh, np.asfortranarray(np.vstack(at(mid)))):
+        return {"witness": mid}
+    if not depth:
+        return {"unresolved": [low, high]}
+    stats["splits"] += 1
+    a = _rotation_interval(mesh, at, slack, low, mid, depth - 1, stats)
+    if a and "witness" in a:
+        return a
+    b = _rotation_interval(mesh, at, slack, mid, high, depth - 1, stats)
+    return b or a
+
+
+def audit_surface_motion(paths_mm, faces, groups, *, knots=None, max_depth=8):
+    """Check a specified co-rotating trajectory, independent of the Blender animation.
+
+    Inputs map each mesh name to (frames, vertices, 3) world positions in mm
+    and a fixed (faces, 3) triangle buffer. Only inter-group pairs are checked.
+    Optional knots map zero-based intervals to a sequence of (fraction, offsets)
+    with per-mesh, piecewise linear translations in mm and zero endpoints.
+    This does not check containment or dynamics. Omitted/degenerate surfaces and
+    unresolved intervals cannot be used to claim clearance.
+    """
+    from functools import lru_cache
+    from itertools import combinations
+
+    import ipctk as ipc
+
+    owners = {name: i for i, names in enumerate(groups) for name in names}
+    if (
+        len(groups) < 2
+        or any(not g for g in groups)
+        or len(owners) != sum(map(len, groups))
+        or owners.keys() != paths_mm.keys()
+        or owners.keys() != faces.keys()
+    ):
+        raise ValueError("Supply disjoint groups covering every surface exactly once")
+    if not isinstance(max_depth, int) or not 0 <= max_depth <= 12:
+        raise ValueError("Invalid subdivision depth")
+    xyz, tri, partial, curves = {}, {}, {}, {}
+    n = None
+    for name in owners:
+        p = np.asarray(paths_mm[name], dtype=float)
+        f = np.asarray(faces[name])
+        if (
+            p.ndim != 3
+            or p.shape[-1] != 3
+            or len(p) < 2
+            or not np.isfinite(p).all()
+            or (n is not None and n != len(p) - 1)
+        ):
+            raise ValueError("Expected synchronized finite positions")
+        n = len(p) - 1
+        if (
+            f.ndim != 2
+            or f.shape[1] != 3
+            or not f.size
+            or f.dtype.kind not in "iu"
+            or f.min() < 0
+            or f.max() >= p.shape[1]
+        ):
+            raise ValueError("Invalid triangle buffer")
+        bad = np.zeros(len(f), dtype=bool)
+        for pos in p:
+            a, b, c = pos[f].transpose(1, 0, 2)
+            bad |= np.linalg.norm(np.cross(b - a, c - a), axis=1) <= 1e-10
+        if bad.any():
+            partial[name] = int(bad.sum())
+        xyz[name] = p
+        tri[name] = f[~bad].astype(np.int32)
+        if len(tri[name]):
+            curves[name] = _rotating_surface(p, f)
+
+    paths = {}
+    for t, steps in (knots or {}).items():
+        if not isinstance(t, int) or not 0 <= t < n:
+            raise ValueError("Invalid time interval for offsets")
+        keys = [(0.0, {})]
+        for w, offsets in steps:
+            if not keys[-1][0] < w < 1 or not offsets.keys() <= owners.keys():
+                raise ValueError("Offset times must increase, with known surface names")
+            values = {k: np.asarray(value, dtype=float) for k, value in offsets.items()}
+            if any(x.shape != (3,) or not np.isfinite(x).all() for x in values.values()):
+                raise ValueError("Invalid offset vector")
+            keys.append((float(w), values))
+        paths[t] = keys + [(1.0, {})]
+    stats = dict(checks=0, splits=0)
+    alerts = []
+    for i, j in combinations(owners, 2):
+        if owners[i] == owners[j] or i not in curves or j not in curves:
+            continue
+        ni, nj = xyz[i].shape[1], xyz[j].shape[1]
+        groups_idx = np.repeat([0, 1], [ni, nj]).astype(np.int32)
+        triangles = np.asfortranarray(np.vstack([tri[i], tri[j] + ni]), dtype=np.int32)
+        edges = np.unique(np.sort(triangles[:, [[0, 1], [0, 2], [1, 2]]].reshape(-1, 2), axis=1), axis=0)
+        mesh = ipc.CollisionMesh(
+            np.asfortranarray(np.vstack([xyz[i][0], xyz[j][0]])), np.asfortranarray(edges), triangles
+        )
+        mesh.can_collide = ipc.make_vertex_patches_filter(groups_idx)
+        margin = curves[i][1] + curves[j][1]
+        for t in range(n):
+            keys = paths.get(t, [(0.0, {}), (1.0, {})])
+            failure = None
+            for (lo, d0), (hi, d1) in zip(keys, keys[1:]):
+
+                @lru_cache(maxsize=20)
+                def at(w):
+                    f = (w - lo) / (hi - lo)
+                    return tuple(curves[k][0](t, w) + (1 - f) * d0.get(k, 0.0) + f * d1.get(k, 0.0) for k in (i, j))
+
+                row = _rotation_interval(mesh, at, margin[t], lo, hi, max_depth, stats)
+                if row:
+                    failure = row
+                    if "witness" in row:
+                        break
+            if failure:
+                alerts.append(dict(pair=[i, j], interval=t, **failure))
+    return dict(
+        method="co-rotating surfaces",
+        intervals=n,
+        partial=partial,
+        alerts=alerts,
+        stats=stats,
+        flagged=len({r["interval"] for r in alerts}),
+        clear=not partial and not alerts,
+    )
+
+
 def _swept_audit(directory: Path, sampled: dict[str, Any]) -> dict[str, Any]:
     """Continuous vertex/face and edge/edge checks over linearized subintervals."""
     import ipctk as ipc

@@ -1095,3 +1095,56 @@ def test_assembly_detour_and_parallel_pad_geometry():
         assert np.allclose(support.max(1), 30.0 + (0.2 if side else -0.2))
         E = np.asarray(F)[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
         assert sorted(map(tuple, E)) == sorted(map(tuple, E[:, ::-1]))
+
+
+def test_rotating_surface_needs_a_curvature_bound_and_initial_check():
+    import itertools
+
+    from scipy.spatial.transform import Rotation
+
+    from harness4d.check import audit_surface_motion
+
+    ipc = pytest.importorskip("ipctk")
+    ipc.set_num_threads(1)
+    f = np.array(
+        [
+            [0, 1, 3],
+            [0, 3, 2],
+            [4, 5, 7],
+            [4, 7, 6],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 3, 7],
+            [2, 7, 6],
+            [0, 2, 6],
+            [0, 6, 4],
+            [1, 3, 7],
+            [1, 7, 5],
+        ]
+    )
+    cube = np.array(list(itertools.product([-1.0, 1.0], repeat=3)))
+    rod = cube * [1, 0.03, 0.06]
+    moving = rod @ Rotation.from_euler("z", [[-60], [60]], degrees=True).as_matrix()
+    fixed = cube * 0.05 + [0.8, 0, 0]
+    poses = dict(a=moving, b=np.stack([fixed] * 2))
+    triangles = dict(a=f, b=f)
+    groups = [["a"], ["b"]]
+    assert moving[:, :, 0].max() < fixed[:, 0].min()
+    report = audit_surface_motion(poses, triangles, groups)
+    assert report["alerts"] == [dict(pair=["a", "b"], interval=0, witness=0.5)]
+    assert not report["clear"]
+    fixed_report = audit_surface_motion(poses, triangles, groups, knots={0: [(0.5, dict(b=[0.0, 0.0, 1.0]))]})
+    assert fixed_report["clear"] and fixed_report["flagged"] == 0
+    at_rest = poses | dict(a=np.stack([rod] * 2))
+    assert audit_surface_motion(at_rest, triangles, groups)["alerts"][0]["witness"] == 0
+    bad = triangles | dict(b=np.vstack([f, [1, 1, 1]]))
+    partial = audit_surface_motion(poses | dict(b=poses["b"] + 5), bad, groups)
+    assert not partial["clear"] and partial["partial"] == dict(b=1)
+    with pytest.raises(ValueError, match="offset"):
+        audit_surface_motion(poses, triangles, groups, knots={0: [(0.5, dict(a=[2, np.nan, 0]))]})
+    with pytest.raises(ValueError, match="positions"):
+        audit_surface_motion(poses | dict(a=moving[:1]), triangles, groups)
+    with pytest.raises(ValueError, match="triangle"):
+        audit_surface_motion(poses, triangles | dict(b=f + 2), groups)
+    with pytest.raises(ValueError, match="disjoint"):
+        audit_surface_motion(poses, triangles, [["a"], ["a", "b"]])
