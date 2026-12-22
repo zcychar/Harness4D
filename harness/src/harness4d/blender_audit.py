@@ -2895,6 +2895,146 @@ def _joint_solution(pairs, low, high, radius, near, gap):
             return (low, high), shift
 
 
+def _solid_signature(mesh):
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        if (
+            not bm.faces
+            or any(not e.is_manifold or not e.is_contiguous for e in bm.edges)
+            or any(not v.is_manifold for v in bm.verts)
+        ):
+            raise ValueError("Invalid wall topology")
+        todo = [next(iter(bm.verts))]
+        seen = set(todo)
+        while todo:
+            v = todo.pop()
+            for e in v.link_edges:
+                w = e.other_vert(v)
+                if w not in seen:
+                    seen.add(w)
+                    todo.append(w)
+        volume = bm.calc_volume(signed=True)
+        if len(seen) != len(bm.verts) or not np.isfinite(volume) or volume <= 0:
+            raise ValueError("Open, split or inverted wall")
+        return len(bm.verts) - len(bm.edges) + len(bm.faces), volume
+    finally:
+        bm.free()
+
+
+def _cut_bore(scene, graph, wall, axis, center, radius, length):
+    """Evaluate a subtraction on the visible surface, retaining its material slots."""
+    if wall.modifiers or wall.data.shape_keys or wall.type != "MESH":
+        raise ValueError("Cannot isolate an unmodified wall")
+    data = bpy.data.meshes.new("Bearing clearance")
+    cutter = bpy.data.objects.new("Bearing clearance", data)
+    bm = bmesh.new()
+    mod = None
+    try:
+        bmesh.ops.create_cone(
+            bm, cap_ends=True, cap_tris=False, segments=96, radius1=radius, radius2=radius, depth=length
+        )
+        bm.to_mesh(data)
+        if wall.data.materials and wall.data.materials[0] is not None:
+            data.materials.append(wall.data.materials[0])
+        scene.collection.objects.link(cutter)
+        cutter.location = center
+        cutter.rotation_mode = "QUATERNION"
+        cutter.rotation_quaternion = mathutils.Vector(axis).to_track_quat("Z", "Y")
+        mod = wall.modifiers.new(name="Coaxial seat", type="BOOLEAN")
+        mod.operation = "DIFFERENCE"
+        mod.solver = "EXACT"
+        mod.material_mode = "INDEX"
+        mod.object = cutter
+        graph.update()
+        return bpy.data.meshes.new_from_object(
+            wall.evaluated_get(graph), depsgraph=graph, preserve_all_data_layers=True
+        )
+    finally:
+        bm.free()
+        if mod is not None:
+            wall.modifiers.remove(mod)
+        bpy.data.objects.remove(cutter, do_unlink=True)
+        bpy.data.meshes.remove(data)
+        graph.update()
+
+
+def _bearing_fit(scene, graph, pivot, contacts, axis, origin, unit_axis, pins, scale):
+    # An independently mounted feature must exist on both sides of a real joint.
+    sides = {scene.objects[n].parent == pivot for n in pins}
+    if len(sides) != 2:
+        raise ValueError("No paired axial surfaces")
+    work = []
+    for a, b in contacts:
+        if (a in pins) == (b in pins):
+            continue
+        pin, wall = (a, b) if a in pins else (b, a)
+        radius, lo, hi = pins[pin]
+        body = scene.objects[wall]
+        if radius <= 0 or hi - lo < 0.5 * radius or radius * 2 > _Surface(body, graph).size * scale * 0.2:
+            raise ValueError("Bearing outside local feature budget")
+        clearance = min(0.15, radius * 0.015)
+        length = (hi - lo + 2 * clearance) / scale
+        center = origin + unit_axis * (hi + lo) / (2 * scale)
+        work.append((pin, wall, center, (radius + clearance) / scale, length, clearance))
+    if not work:
+        raise ValueError("No opposing cylinder and wall")
+    old = {}
+    pending = []
+    changes = []
+    success = False
+    try:
+        for pin, wall, center, radius, length, clearance in work:
+            obj = scene.objects[wall]
+            old.setdefault(wall, obj.data)
+            signature, v0 = _solid_signature(old[wall])
+            result = _cut_bore(scene, graph, obj, unit_axis, center, radius, length)
+            pending.append(result)
+            after, v1 = _solid_signature(result)
+            if signature != after or not 0 < 1 - v1 / v0 <= 0.02 or list(result.materials) != list(old[wall].materials):
+                raise ValueError("Seat exceeds topology, volume or appearance budget")
+            obj.data = result
+            graph.update()
+            if _Surface(obj, graph).intersects(_Surface(scene.objects[pin], graph)):
+                raise ValueError("Bearing clearance failed")
+            changes.append(
+                dict(
+                    pin=pin,
+                    wall=wall,
+                    clearance_mm=clearance,
+                    removed_fraction=float(1 - v1 / v0),
+                    euler=after,
+                    extent_mm=length * scale,
+                    radius_mm=radius * scale,
+                )
+            )
+        success = True
+        return dict(changed=True, axis=axis, pairs=contacts, bores=changes)
+    finally:
+        if not success:
+            for n, mesh in old.items():
+                scene.objects[n].data = mesh
+        for mesh in pending:
+            if not mesh.users:
+                bpy.data.meshes.remove(mesh)
+        graph.update()
+
+
+def _coaxial_pin(xy, z):
+    """Identify two full rings centered on the observed joint, not a partial arc."""
+    r = np.linalg.norm(xy, axis=1)
+    if len(r) < 24 or r.min() <= 0 or np.ptp(r) >= 0.02 * r.mean() or np.ptp(z) <= 0:
+        return
+    lo, hi = float(z.min()), float(z.max())
+    if np.minimum(z - lo, hi - z).max() > 0.001 * (hi - lo):
+        return
+    for subset in (xy[z < 0.5 * (lo + hi)], xy[z >= 0.5 * (lo + hi)]):
+        t = np.sort(np.arctan2(subset[:, 1], subset[:, 0]))
+        if len(t) < 12 or np.diff(np.r_[t, t[0] + 2 * np.pi]).max() > np.pi / 5:
+            return
+    return float(r.max()), lo, hi
+
+
 def _joint_profile(scene, graph, pivot, contacts, spec):
     """Only allow rigid, one-DOF local joints. Measurements in the carrier's frame, in mm."""
     if pivot.constraints or pivot.rotation_mode != "XYZ" or pivot.type != "EMPTY" or pivot.parent_type != "OBJECT":
@@ -2929,6 +3069,7 @@ def _joint_profile(scene, graph, pivot, contacts, spec):
     origin = np.array(pivot.matrix_world.translation)
     basis = carrier[:3, plane]
     coords = {}
+    pins = {}
     for obj in peers:
         part = _Surface(obj, graph)
         bm = bmesh.new()
@@ -2945,10 +3086,14 @@ def _joint_profile(scene, graph, pivot, contacts, spec):
         xy = (part.xyz - origin) @ basis * scale
         if obj.parent == pivot:
             xy = xy @ _rot2(pose[0, axis])
-        r = np.linalg.norm(xy, axis=1)
-        if np.ptp(r) < 0.02 * r.mean() and np.linalg.norm(xy.mean(axis=0)) < 0.02 * r.mean():
-            raise ValueError("Coaxial bearing needs a seat")
+        pin = _coaxial_pin(xy, (part.xyz - origin) @ carrier[:3, axis] * scale)
+        if pin is not None:
+            pins[obj.name] = pin
         coords[obj.name] = _outline(xy)
+    if pins:
+        if not spec["bore"]:
+            raise ValueError("Coaxial bearing needs a seat")
+        return _bearing_fit(scene, graph, pivot, contacts, axis, origin, carrier[:3, axis], pins, scale)
     radius = max(np.linalg.norm(coords[b], axis=1).max() for a, b in contacts)
     pairs = [(coords[a], coords[b]) for a, b in contacts]
     near = all(np.linalg.norm(a, axis=1).min() < 0.1 * radius for a, b in pairs)

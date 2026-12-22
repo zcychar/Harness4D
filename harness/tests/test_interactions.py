@@ -462,3 +462,25 @@ def test_joint_clearance_uses_one_offset_for_all_angles(tmp_path):
         check.prepare_contact_geometry(
             p, tmp_path / "out", dict(groups=[["left"], ["right"]]), joint_from={}, joint_stops=True
         )
+
+
+def test_coaxial_feature_needs_two_complete_aligned_rings():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_coaxial_pin"]
+    ns = {"np": np}
+    exec(compile(tree, str(f), "exec"), ns)
+    pin = ns["_coaxial_pin"]
+    a = np.arange(32) * np.pi / 16
+    xy = np.tile(np.stack([np.cos(a), np.sin(a)], axis=1), (2, 1))
+    z = np.repeat([-2, 3], 32)
+    assert pin(xy, z) == pytest.approx((1, -2, 3))
+    assert pin(xy + 0.1, z) is None
+    assert pin(xy[:-8], z[:-8]) is None
+    assert pin(xy, z * 0) is None
+    assert pin(xy, np.arange(len(z))) is None

@@ -971,6 +971,7 @@ def prepare_contact_geometry(
     joint_from: dict[str, Any] | None = None,
     joint_stops: bool = False,
     joint_seating: bool = False,
+    bearing_clearance: bool = False,
     approach_from: dict[str, Any] | None = None,
     align_faces: bool = False,
     plan_clearance: bool = False,
@@ -989,7 +990,9 @@ def prepare_contact_geometry(
     reject a new collision or support loss before accepting any placement.
     With joint_from and a matching audit, propose either a bounded end stop
     or a small carrier-frame seating offset for a rigid, single-axis joint.
-    This uses projected envelopes. Verify the actual full scene afterwards.
+    This uses projected envelopes. For matching cylindrical knuckles,
+    bearing_clearance can cut a relief directly in the opposing visible surface.
+    Verify the actual full scene afterwards.
     With approach_from provide the matching static hold report and the same roles and
     windows. Only the gripper is keyed. Optionally align opposed planar contact faces.
     Both the resulting approach and the moving hold need a separate free-body replay.
@@ -1021,7 +1024,7 @@ def prepare_contact_geometry(
     root.mkdir(exist_ok=True, parents=True)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     settings: dict[str, Any] = {"groups": contract["groups"]}
-    if bool(joint_stops or joint_seating) != (joint_from is not None):
+    if bool(joint_stops or joint_seating or bearing_clearance) != (joint_from is not None):
         raise ValueError("Joint repair requires its own observations and operation")
     if joint_from is not None:
         if layout_from is not None or approach_from is not None:
@@ -1031,7 +1034,7 @@ def prepare_contact_geometry(
         pairs = [r["pair"] for r in _pair_history(joint_from) if r["native"]]
         if any(n not in names for pair in pairs for n in pair):
             raise ValueError("Undeclared joint part")
-        settings.update(articulated=pairs, stop=joint_stops, seat=joint_seating)
+        settings.update(articulated=pairs, stop=joint_stops, seat=joint_seating, bore=bearing_clearance)
     if align_faces and approach_from is None:
         raise ValueError("Face alignment needs a grip report")
     if not np.isfinite(position_tolerance_mm) or position_tolerance_mm < 0 or not 0 <= tilt_tolerance_deg <= 90:
