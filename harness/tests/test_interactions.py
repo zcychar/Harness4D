@@ -74,6 +74,16 @@ def test_contact_is_distinct_from_hold():
     )
     s = summarize_interactions(data)
     assert s["paired"] == 1 and s["held"] == 0 and s["unobserved"] == 1
+    assert not s["internal_conflict"]
+    no_external = dict(data, events=[], crossings=0)
+    pads = [dict(pair=["a", "b"], ticks=[1, 2])]
+    with_collision = summarize_interactions(dict(no_external, pad_intersections=pads))
+    assert with_collision["internal_conflict"] and with_collision["crossings"] == 0
+    assert with_collision["paired"] == s["paired"]
+    from harness4d.check import format_check4d_report_md
+
+    msg = format_check4d_report_md(dict(interaction=with_collision), "1234")
+    assert "2/5 sampled instants within their own assembly" in msg
 
 
 def test_do_not_edit_parent(tmp_path):
@@ -778,7 +788,7 @@ def test_unlabelled_links_need_unique_pair_and_temporal_evidence():
         linked_surfaces=[summary, dict(summary, target="second")],
     )
     info = summarize_interactions(raw)
-    assert info["crossings"] == 0
+    assert info["crossings"] == 0 and info["internal_conflict"]
     md = check.format_check4d_report_md(dict(interaction=info), "1" * 64)
     assert md.count("Between links of") == 1 and "3/5 native frames" in md
     history["tool"]["targets"]["nearby"] = [[i, 0.5, 6.0, p] for i, _, _, p in target]

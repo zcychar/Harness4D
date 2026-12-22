@@ -2395,10 +2395,15 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
     pending = [[] for _ in grips]
     routers, history = {}, {}
     declared = {n for g in grips for n in g}
+    # The inter-assembly test intentionally omits pairs installed on the same carrier.
+    internal = {tuple(sorted((a, b))): [] for _, a, b in grips if group[a] == group[b]}
     for j in range((end - start) * substeps + 1):
         t = start + j / substeps
         meshes = surfaces(t)
         hits = crossing(meshes)
+        for (a, b), ticks in internal.items():
+            if meshes[a].intersects(meshes[b]):
+                ticks.append(j)
         if ccd:
             ccd.add(j, meshes, hits)
         if hits:
@@ -2501,6 +2506,7 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
         events=events,
         linked_surfaces=_link_evidence(history),
         invalid_links=[name for name, rec in history.items() if not rec["valid"]],
+        pad_intersections=[dict(pair=list(pair), ticks=ticks) for pair, ticks in internal.items()],
         windows=pending,
         contacts=gaps,
         probes=tests,

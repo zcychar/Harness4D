@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from harness4d.check import run_check4d
+from harness4d.check import run_check4d, run_interaction_pass, summarize_interactions
 from harness4d.config import PACKAGE_ROOT, resolve_runtime_paths
 
 PATHS = resolve_runtime_paths()
@@ -24,6 +24,51 @@ def test_standalone_blender_scripts_parse() -> None:
     ):
         src = (PACKAGE_ROOT / rel).read_text(encoding="utf-8")
         ast.parse(src, filename=rel)
+
+
+@pytest.mark.blender
+@pytest.mark.skipif(not HAS_BLENDER, reason="Headless Blender executable not installed.")
+def test_opposing_faces_inside_one_assembly(tmp_path: Path) -> None:
+    path = tmp_path / "internal.blend"
+    script = tmp_path / "internal.py"
+    script.write_text(
+        """import bpy, sys
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.frame_start, scene.frame_end = 1, 2
+for name, pos in [('target', (0., 1., 0.)), ('a', (0., 0., 0.)), ('b', (-.04, .006, .002))]:
+    bpy.ops.mesh.primitive_cube_add(size=.016, location=pos)
+    bpy.context.object.name = name
+pad = scene.objects['b']
+for f,x in [(1,-.04),(2,.04)]:
+    pad.location.x=x
+    pad.keyframe_insert(data_path='location', frame=f)
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            PATHS.blender_bin,
+            "-b",
+            "-t",
+            "1",
+            "--factory-startup",
+            "--disable-autoexec",
+            "--python-exit-code",
+            "2",
+            "-P",
+            str(script),
+            "--",
+            str(path),
+        ],
+        check=True,
+    )
+    spec = dict(groups=[["target"], ["a", "b"]], grasps=[["target", "a", "b"]], windows=[[]])
+    data = run_interaction_pass(path, tmp_path / "audit", spec, substeps=2)
+    summary = summarize_interactions(data)
+    assert data["pad_intersections"] == [dict(pair=["a", "b"], ticks=[1])]
+    assert summary["internal_conflict"] and not summary["crossings"]
 
 
 @pytest.mark.blender

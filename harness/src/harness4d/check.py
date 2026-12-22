@@ -366,6 +366,14 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
             lines.append("- No continuous sweep backend. Sampled results only.")
         if info.get("invalid_links"):
             lines.append(f"- Internal links unresolved after topology changes: {info['invalid_links'][:5]}.")
+        for pair in info.get("pad_intersections", []):
+            a, b = pair["pair"]
+            if pair["ticks"]:
+                lines.append(
+                    f"- Declared opposing pads `{a}` and `{b}` intersect at {len(pair['ticks'])}/{info['samples']} "
+                    f"sampled instants within their own assembly. First ticks: {pair['ticks'][:5]}. "
+                    "Check the opening limit before interpreting bilateral proximity."
+                )
         shown = set()
         for item in info.get("linked_surfaces", [])[:5]:
             tool = item["tool"]
@@ -703,6 +711,7 @@ def run_check4d(
         if (
             (info.get("swept") and (info["swept"]["flagged"] or info["swept"]["unknown"]))
             or info["crossings"]
+            or info["internal_conflict"]
             or info["paired"] < info["expected"]
             or info["unobserved"]
             or info["held"] < len(info["probes"])
@@ -1072,7 +1081,13 @@ def _pair_history(data: dict[str, Any]) -> list[dict[str, Any]]:
 def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
     contacts = [entry for group in data["contacts"] for entry in group]
     held = sum(p["held"] for p in data["probes"])
+    pads = data.get("pad_intersections", [])
+    internal_conflict = any(pair["ticks"] for pair in pads) or any(
+        x.get("internal", {}).get("crossing") for x in data.get("linked_surfaces", [])
+    )
     return dict(
+        internal_conflict=internal_conflict,
+        pad_intersections=pads,
         swept=data.get("swept"),
         samples=data["samples"],
         crossings=data["crossings"],
