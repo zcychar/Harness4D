@@ -2194,7 +2194,7 @@ def _align_link_faces(body, pads, sides, pin, up, close, group, scale):
     poses = {n: np.eye(4) for n in group}
     top = (body.xyz @ up).max()
     height = np.ptp(body.xyz @ up)
-    dz = top - 0.42 * height - min((p.xyz @ up).min() for p in pads)
+    dz = top - 0.62 * height - min((p.xyz @ up).min() for p in pads)
     if abs(dz) > 0.65 * height:
         raise ValueError("Pin shift outside stroke")
     normals = []
@@ -2208,7 +2208,7 @@ def _align_link_faces(body, pads, sides, pin, up, close, group, scale):
         xyz = (pad.xyz - pin) @ rot.T + pin
         off = up * dz
         spacing = ((xyz + off) @ normal).min() - (body.xyz @ normal).max()
-        delta = 0.24 / scale - spacing
+        delta = 0.25 / scale - spacing
         if abs(delta) > 0.08 * np.ptp(body.xyz @ close):
             raise ValueError("Axle displacement outside fit tolerance")
         for name in link:
@@ -2288,7 +2288,7 @@ def _stage_grip(scene, spec):
     for i, (grip, windows) in enumerate(zip(spec["grasps"], spec["windows"], strict=True)):
         row = {"changed": False, "spans": [], "rejected": []}
         if spec["align"]:
-            row.update(clearance_mm=0.24, depth_fraction=0.42)
+            row.update(clearance_mm=0.25, depth_fraction=0.62)
         records[str(i)] = row
         if not windows or i not in spec["held"]:
             row["rejected"].append("No verified static pinch")
@@ -2598,12 +2598,178 @@ def _free_space_tracks(scene, spec):
     }
 
 
+def _blend_s(t):
+    t = np.clip(t, 0.0, 1.0)
+    return t**3 * (10 + t * (-15 + 6 * t))
+
+
+def _return_center(points, up, floor, tool_size):
+    """Join two open configurations with eased ascent, translation and descent."""
+    count = len(points)
+    if count < 5:
+        return None
+    start, end = points[0], points[-1]
+    u = np.linspace(0, 1, count)
+    delta = end - start
+    horiz = delta - up * (delta @ up)
+    z0, z1 = start @ up, end @ up
+    # Retain a high observed excursion but reject isolated spikes as waypoints.
+    arc = max(float(np.quantile(points @ up, 0.80)), floor, z0, z1)
+    if arc - min(z0, z1) > tool_size * 2:
+        return None
+    height = np.where(u < 0.5, z0 + (arc - z0) * _blend_s(2 * u), z1 + (arc - z1) * _blend_s(2 * (1 - u)))
+    # Finish more of the vertical motion before sweeping laterally past the support.
+    u0 = 0.23
+    p = start[None, :] + _blend_s((u - u0) / (1 - 2 * u0))[:, None] * horiz[None, :]
+    p += (height - z0)[:, None] * up[None, :]
+    p[0], p[-1] = start, end
+    return p
+
+
+def _idle_windows(spec):
+    groups = {n: i for i, names in enumerate(spec["groups"]) for n in names}
+    series = {}
+    for (body, a, b), frames in zip(spec["grasps"], spec["windows"], strict=True):
+        if not frames or groups[a] != groups[b]:
+            continue
+        for span in np.split(frames, np.flatnonzero(np.diff(frames) > 1) + 1):
+            series.setdefault(groups[a], []).append((int(span[0]), int(span[-1]), (body, a, b)))
+    for gid, windows in series.items():
+        windows.sort()
+        if any(x[1] >= y[0] for x, y in zip(windows, windows[1:])):
+            continue
+        yield spec["groups"][gid], windows
+
+
+def _return_tracks(scene, spec):
+    """Repair the gripper outside contact only. Do not touch payload keys."""
+    graph = bpy.context.evaluated_depsgraph_get()
+    up = _unit(-np.array(scene.gravity))
+    scale = scene.unit_settings.scale_length * 1000
+    fps = scene.render.fps / scene.render.fps_base
+    records = {}
+    edits = {}
+    straighten = {}
+    for group, windows in _idle_windows(spec):
+        if len(group) < 3 or any(
+            scene.objects[n].constraints
+            or scene.objects[n].parent_type != "OBJECT"
+            or scene.objects[n].children
+            or (scene.objects[n].parent and scene.objects[n].parent.name in group)
+            for n in group
+        ):
+            continue
+        warm = max(2, round(0.19 * fps))
+        objects = [scene.objects[n] for n in group]
+        population = [n for g in spec["groups"] for n in g if n not in group]
+        history = []
+        if spec["connect"]:
+            for (_, e, src), (s, _, dst) in zip(windows, windows[1:]):
+                if set(src[1:]) != set(dst[1:]):
+                    continue
+                lo, hi = e + warm, s - warm
+                if hi - lo < 5:
+                    continue
+                # Skip intervals without an abrupt switch or any gripper crossing.
+                events = [r for r in spec["signals"] if lo < r[0] < hi and (r[1] in group or r[2] in group)]
+                path = []
+                base = []
+                obstacle = []
+                width = []
+                for f in range(lo, hi + 1):
+                    scene.frame_set(f)
+                    tools = {o.name: _Surface(o, graph) for o in objects}
+                    center = (tools[src[1]].center + tools[src[2]].center) / 2
+                    path.append(center)
+                    base.append(center @ up - min((m.xyz @ up).min() for m in tools.values()))
+                    width.append(max(m.size for m in tools.values()))
+                    obstacle.append(max((_Surface(scene.objects[n], graph).xyz @ up).max() for n in population))
+                x = np.asarray(path)
+                speeds = np.linalg.norm(np.diff(x, axis=0), axis=1)
+                size = max(width)
+                if size <= 0 or (not events and speeds.max() < max(0.16 * size, 2.0 * np.median(speeds))):
+                    continue
+                floor = max(obstacle) + max(base) + max(0.02 * size, 0.003 / scene.unit_settings.scale_length)
+                fit = _return_center(x, up, floor, size)
+                if fit is None:
+                    continue
+                peak = float(np.linalg.norm(np.diff(fit, axis=0), axis=1).max())
+                if peak >= speeds.max():
+                    continue
+                for i, shift in enumerate(fit - x):
+                    if i in (0, len(x) - 1):
+                        continue
+                    f = lo + i
+                    scene.frame_set(f)
+                    for tool in objects:
+                        value = shift
+                        if tool.parent:
+                            value = np.linalg.solve(
+                                np.array(tool.parent.matrix_world @ tool.matrix_parent_inverse)[:3, :3], shift
+                            )
+                        edits.setdefault(tool.name, {})[f] = np.asarray(tool.location).copy() + value
+                history.append(
+                    dict(first=lo, last=hi, step_before_mm=float(speeds.max() * scale), step_after_mm=peak * scale)
+                )
+        # Only straight-line the actuator's own transient contact intervals.
+        if spec["straighten"]:
+            for low, high, names in windows:
+                body, *pads = names
+                for a in [low, high]:
+                    span = range(a - warm, a) if a == low else range(a, a + warm)
+                    for f in span:
+                        if f < scene.frame_start or f >= scene.frame_end or any(i <= f < j for i, j, _ in windows):
+                            continue
+
+                        def hits(t):
+                            k = int(np.floor(t))
+                            scene.frame_set(k, subframe=float(t - k))
+                            target = _Surface(scene.objects[body], graph)
+                            return any(target.intersects(_Surface(scene.objects[n], graph)) for n in pads)
+
+                        if hits(f) or hits(f + 1):
+                            continue
+                        if any(hits(f + u / 16) for u in range(1, 16)):
+                            for n in group:
+                                straighten.setdefault(n, set()).add(f)
+        if history:
+            records[group[0]] = dict(changed=True, transfers=history)
+    for name in set(edits) | set(straighten):
+        obj = scene.objects[name]
+        if obj.animation_data and obj.animation_data.action:
+            obj.animation_data.action = obj.animation_data.action.copy()
+        for f, value in edits.get(name, {}).items():
+            obj.location = value
+            obj.keyframe_insert(data_path="location", frame=f)
+        spans = straighten.get(name)
+        if spans and obj.animation_data and obj.animation_data.action:
+            applied = set()
+            action = obj.animation_data.action
+            for curve in _motion_curves(scene):
+                if curve.id_data != action:
+                    continue
+                if curve.data_path not in ("location", "rotation_euler", "rotation_quaternion", "delta_location"):
+                    continue
+                times = {point.co.x for point in curve.keyframe_points}
+                for point in curve.keyframe_points:
+                    if point.co.x in spans and point.co.x + 1 in times and point.interpolation != "LINEAR":
+                        point.interpolation = "LINEAR"
+                        applied.add(int(point.co.x))
+                curve.update()
+            if applied:
+                records.setdefault(name, dict(changed=True))["limited_intervals"] = sorted(applied)
+    scene.frame_set(scene.frame_start)
+    return records
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
     graph = bpy.context.evaluated_depsgraph_get()
     data = json.loads(request.read_text())
-    if "detour" in data:
+    if "connect" in data:
+        records = _return_tracks(scene, data)
+    elif "detour" in data:
         records = _free_space_tracks(scene, data)
     elif "held" in data:
         records = _stage_grip(scene, data)

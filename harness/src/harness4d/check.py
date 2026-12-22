@@ -972,6 +972,8 @@ def prepare_contact_geometry(
     align_faces: bool = False,
     plan_clearance: bool = False,
     plan_carry: bool = False,
+    connect_transfers: bool = False,
+    limit_overshoot: bool = False,
     floor_z: float | None = None,
 ) -> dict[str, Any]:
     """Prepare an isolated candidate for seam repair or support-aware rigid placement.
@@ -987,6 +989,9 @@ def prepare_contact_geometry(
     with limited placement changes or smooth shared vertical detours, respectively.
     Only use floor_z for a known horizontal support in scene coordinates. Recheck the
     new full scene, including subframes and support, before considering promotion.
+    On the audited result, connect_transfers joins abrupt open-jaw transfers outside
+    the declared grips. limit_overshoot bounds interpolation on short closure
+    segments with crossing-free endpoints. Always recheck native subframes.
 
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
@@ -1006,6 +1011,15 @@ def prepare_contact_geometry(
     settings: dict[str, Any] = {"groups": contract["groups"]}
     if align_faces and approach_from is None:
         raise ValueError("Face alignment needs a grip report")
+    if connect_transfers or limit_overshoot:
+        if approach_from is None or plan_carry or plan_clearance or align_faces:
+            raise ValueError("Join only after a separate grip or carry audit")
+        signals = [
+            (approach_from["start"] + tick / approach_from["substeps"], a, b)
+            for tick, pairs in approach_from["events"]
+            for a, b in pairs
+        ]
+        settings.update(connect=connect_transfers, straighten=limit_overshoot, signals=signals)
     if plan_carry or plan_clearance:
         if approach_from is None or align_faces:
             raise ValueError("Plan transfers from a separately audited approach")
@@ -1066,7 +1080,9 @@ def prepare_contact_geometry(
         if not any(r["changed"] for r in records.values()):
             shutil.copyfile(path, work / "result.blend")
         result = dict(
-            operation="transport"
+            operation="return"
+            if connect_transfers or limit_overshoot
+            else "transport"
             if plan_carry or plan_clearance
             else ("approach" if approach_from is not None else ("layout" if layout_from is not None else "shell")),
             parent_sha256=sha,

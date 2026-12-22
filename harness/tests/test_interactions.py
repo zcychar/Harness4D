@@ -359,3 +359,35 @@ def test_opening_includes_edges_above_obstruction_and_budget():
     reversed_res = ns["_opening_displacement"](limits, rows[::-1], limits, 1.0e-12)
     for n in limits:
         assert np.allclose(res[n], reversed_res[n])
+
+
+def test_unloaded_return_keeps_boundary_and_does_not_merge_simultaneous_grasps():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    tree.body = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name in {"_return_center", "_blend_s", "_idle_windows"}
+    ]
+    ns = {"np": np}
+    exec(compile(tree, str(f), "exec"), ns)
+    x = np.zeros((13, 3))
+    x[6:, 1] = 2.2
+    z = ns["_return_center"](x, np.array([0.0, 0.0, 1.0]), 1.0, 2.0)
+    assert (z[[0, -1]] == x[[0, -1]]).all()
+    assert z[6, 2] >= 1.0 and np.linalg.norm(np.diff(z, axis=0), axis=1).max() < 2.2
+    assert ns["_return_center"](x, np.array([0.0, 0.0, 1.0]), 5.0, 2.0) is None
+    contract = dict(
+        groups=[["a"], ["b"], ["c", "d"]],
+        grasps=[["a", "c", "d"], ["b", "c", "d"]],
+        windows=[[1, 2, 3, 15, 16], [8, 9, 10]],
+    )
+    g = list(ns["_idle_windows"](contract))
+    assert len(g) == 1 and [(lo, h) for lo, h, _ in g[0][1]] == [(1, 3), (8, 10), (15, 16)]
+    contract["windows"][1] = [3, 4, 5]
+    assert not list(ns["_idle_windows"](contract))
