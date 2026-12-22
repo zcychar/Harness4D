@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -81,15 +83,22 @@ def compute_visual_and_contour_audit(
                 sy, sx = np.where(src_fg)
                 ry, rx = np.where(ren_fg)
                 centroid_shifts.append(
-                    ((float(np.mean(rx)) - float(np.mean(sx))) / float(w), (float(np.mean(ry)) - float(np.mean(sy))) / float(h))
+                    (
+                        (float(np.mean(rx)) - float(np.mean(sx))) / float(w),
+                        (float(np.mean(ry)) - float(np.mean(sy))) / float(h),
+                    )
                 )
 
         # Prefer the opaque scene render when available; otherwise composite onto the source frame's pixels.
         cam_rgb_png = work_dir / f"cam_rgb_f{df:04d}.png"
         if cam_rgb_png.is_file():
-            comp_rgb = np.asarray(Image.open(cam_rgb_png).convert("RGB").resize((w, h), Image.Resampling.BILINEAR), dtype=np.uint8)
+            comp_rgb = np.asarray(
+                Image.open(cam_rgb_png).convert("RGB").resize((w, h), Image.Resampling.BILINEAR), dtype=np.uint8
+            )
         else:
-            comp_rgb = np.clip(rgba[..., :3] * ren_alpha[..., None] + src_rgb.astype(np.float32) * (1.0 - ren_alpha[..., None]), 0, 255).astype(np.uint8)
+            comp_rgb = np.clip(
+                rgba[..., :3] * ren_alpha[..., None] + src_rgb.astype(np.float32) * (1.0 - ren_alpha[..., None]), 0, 255
+            ).astype(np.uint8)
 
         lab_ren = _rgb_to_cie_lab(comp_rgb)
         lab_fg = _rgb_to_cie_lab(np.clip(rgba[..., :3], 0, 255).astype(np.uint8))
@@ -191,7 +200,9 @@ def compose_review_4d_sheet(
     diag_frames: list[int] = raw_check.get("diagnostic_frames", [])
     n_vid = len(video_frames_rgb) if video_frames_rgb is not None else 0
     f_start, f_end = raw_check.get("frame_range", [1, max(1, n_vid)])
-    ortho_meta = raw_check.get("ortho_projection", {"center_xyz": [0.0, 0.0, 0.15], "ortho_scale": 1.2, "resolution_px": 360})
+    ortho_meta = raw_check.get(
+        "ortho_projection", {"center_xyz": [0.0, 0.0, 0.15], "ortho_scale": 1.2, "resolution_px": 360}
+    )
     cx, cy, cz = ortho_meta["center_xyz"]
     o_scale = float(ortho_meta["ortho_scale"])
     o_res = int(ortho_meta["resolution_px"])
@@ -209,7 +220,9 @@ def compose_review_4d_sheet(
         if video_frames_rgb is not None and n_vid > 0:
             ratio = float(df - f_start) / float(max(1, f_end - f_start))
             v_idx = int(np.clip(round(ratio * (n_vid - 1)), 0, n_vid - 1))
-            src_rgb = cv2.resize(video_frames_rgb[v_idx], (cell_w, cell_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+            src_rgb = cv2.resize(video_frames_rgb[v_idx], (cell_w, cell_h), interpolation=cv2.INTER_AREA).astype(
+                np.float32
+            )
         else:
             v_idx = df - f_start
             src_rgb = np.full((cell_h, cell_w, 3), 235.0, dtype=np.float32)
@@ -275,7 +288,9 @@ def compose_review_4d_sheet(
             if not g_pts:
                 continue
             col = PALETTE_RGB[(g_idx + 2) % len(PALETTE_RGB)]
-            px_list = [world_to_ortho_pixel(float(pt[0]), float(pt[ax_v]), cx, c_v, o_scale, bottom_size) for pt in g_pts]
+            px_list = [
+                world_to_ortho_pixel(float(pt[0]), float(pt[ax_v]), cx, c_v, o_scale, bottom_size) for pt in g_pts
+            ]
             if len(px_list) >= 2:
                 draw.line(px_list, fill=col, width=3)
             p0, p1 = px_list[0], px_list[-1]
@@ -296,7 +311,9 @@ def compose_review_4d_sheet(
 
     x_b = (total_w - bottom_size * 2) // 2
     sheet.paste(_build_ortho("ortho_plan.png", "ORTHO TOP (+Z: XY) [solid=blend, dash=ref]", True), (x_b, cell_h))
-    sheet.paste(_build_ortho("ortho_side.png", "ORTHO SIDE (-Y: XZ) [red ring=violation]", False), (x_b + bottom_size, cell_h))
+    sheet.paste(
+        _build_ortho("ortho_side.png", "ORTHO SIDE (-Y: XZ) [red ring=violation]", False), (x_b + bottom_size, cell_h)
+    )
 
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_jpg, quality=88)
@@ -316,6 +333,28 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
         "",
     ]
 
+    info = raw_check.get("interaction")
+    if info:
+        lines.extend(
+            [
+                "## Subframe and grip checks",
+                f"- Crossings: {info['crossings']}/{info['samples']} sampled instants, {info['substeps']} subdivisions per interval. This is a sampled surface test.",
+                f"- Both pads near without crossing: {info['paired']}/{info['expected']} moving samples. Unknown windows: {info['unobserved']}.",
+                f"- Moving payload follows under jaw-only drive: {info['followed']}/{len(info['probes'])} (unsupported trials are unresolved)."
+                if info["probes"]
+                else "- No moving grasp verified. Do not infer grasp success.",
+                f"- Gravity hold (isolated, assumed friction): {info['held']}/{len(info['probes'])}. Probe details: {info['probes'][:4]}",
+                f"- First crossings [tick, pairs] at frame {info['start']} + tick/{info['substeps']}: {info['first_events']}",
+                "Repair pad clearance and timing before accepting motion driven by animation.",
+            ]
+        )
+        sweep = info.get("swept")
+        if sweep:
+            lines.append(
+                f"- Continuous check (linear between samples): {sweep['flagged']}/{sweep['intervals']} intervals flagged, {len(sweep['extra_intervals'])} between clear endpoints, {len(sweep['unknown'])} with changed topology (unknown)."
+            )
+        else:
+            lines.append("- No continuous sweep backend. Sampled results only.")
     excs = raw_check.get("exceptions", [])
     if excs:
         lines.append("## Physical Exceptions (Top 6)")
@@ -333,7 +372,7 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
             )
         lines.append("")
     else:
-        lines.append("## Physical Collision & Containment Check: `PASS`\n")
+        lines.append("## Grouped sampled check: no exceptions detected\n")
 
     lock_res = raw_check.get("entity_lock")
     if lock_res:
@@ -401,6 +440,8 @@ def run_check4d(
     foreground_mode: str = "auto",
     no_render: bool | None = None,
     audit_visual: bool | None = None,
+    interaction_contract: dict[str, Any] | None = None,
+    interaction_substeps: int = 4,
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Execute headless `blender_audit.py` and write `report.json`, `report.md`, and `review_4d_sheet.jpg`."""
@@ -435,6 +476,9 @@ def run_check4d(
         "--background",
         "-noaudio",
         "--factory-startup",
+        "--disable-autoexec",
+        "--python-exit-code",
+        "2",
         str(b_path),
         "--python",
         str(script_path),
@@ -463,7 +507,7 @@ def run_check4d(
 
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=effective_timeout, check=False)
     raw_file = o_dir / "raw_check.json"
-    if not raw_file.is_file():
+    if proc.returncode or not raw_file.is_file():
         raise RuntimeError(
             f"blender_audit failed (exit {proc.returncode}).\nSTDOUT:\n{proc.stdout[-800:]}\nSTDERR:\n{proc.stderr[-800:]}"
         )
@@ -528,7 +572,9 @@ def run_check4d(
                     "Rendered foreground overlaps poorly with the source silhouette."
                 )
             if effective_audit_visual and warnings and raw_check.get("status") == "clean":
-                if (low_c is not None and low_c > vcfg.max_low_contrast_rate) or (ar is not None and (ar < 0.38 or ar > 2.5)):
+                if (low_c is not None and low_c > vcfg.max_low_contrast_rate) or (
+                    ar is not None and (ar < 0.38 or ar > 2.5)
+                ):
                     raw_check["status"] = "needs_refinement"
 
     if effective_audit_visual and warnings:
@@ -536,8 +582,181 @@ def run_check4d(
     elif vcfg.require_opaque_rgb_world and raw_check.get("film_transparent"):
         raw_check["visual_warnings"] = warnings[:1]
 
+    contract = interaction_contract
+    if contract is None and raw_check.get("interaction_contract") is not None:
+        contract = json.loads(raw_check["interaction_contract"])
+    if contract is None:
+        groups = list(raw_check.get("entity_groups", {}).values())
+        if len(groups) >= 2:
+            contract = {"groups": groups}
+    if contract is not None:
+        replay = run_interaction_pass(
+            b_path,
+            o_dir / "interactions",
+            contract,
+            substeps=interaction_substeps,
+            blender_bin=paths.blender_bin,
+            timeout=effective_timeout,
+        )
+        if replay["blend_sha256"] != blend_sha:
+            raise RuntimeError("Scene changed during verification")
+        info = summarize_interactions(replay)
+        raw_check["interaction"] = info
+        if (
+            (info.get("swept") and (info["swept"]["flagged"] or info["swept"]["unknown"]))
+            or info["crossings"]
+            or info["paired"] < info["expected"]
+            or info["unobserved"]
+            or info["held"] < len(info["probes"])
+            or info["followed"] < len(info["probes"])
+        ):
+            if raw_check.get("status") == "clean":
+                raw_check["status"] = "needs_refinement"
     report_md = format_check4d_report_md(raw_check, blend_sha)
     (o_dir / "report.md").write_text(report_md, encoding="utf-8")
     (o_dir / "report.json").write_text(json.dumps(raw_check, indent=2), encoding="utf-8")
     raw_check["report_md"] = report_md
     return raw_check
+
+
+def align_source_motion(source_rgb: np.ndarray, rendered_rgb: np.ndarray, start: int, end: int) -> list[float]:
+    """Estimate a bounded monotone retiming from source/preview changes, without evaluation targets."""
+    n = len(rendered_rgb)
+    if n < 4 or len(source_rgb) != n or end <= start:
+        raise ValueError("Use paired previews spanning a moving timeline")
+
+    def energy(video):
+        arr = np.stack([cv2.resize(f, (48, 32), interpolation=cv2.INTER_AREA) for f in video]).astype(float)
+        x = np.abs(np.diff(arr, axis=0)).mean(axis=(1, 2, 3))
+        if x.sum() < 1e-5:
+            return None
+        x = np.sqrt(x + np.mean(x) * 0.25)
+        return np.r_[0.0, np.cumsum(x) / x.sum()]
+
+    a, b = energy(source_rgb), energy(rendered_rgb)
+    frames = np.arange(start, end + 1, dtype=float)
+    if a is None or b is None:
+        return frames.tolist()
+    axis = np.linspace(start, end, n)
+    displacement = np.interp(a, b, axis) - axis
+    displacement[[0, -1]] = 0.0
+    bound = (end - start) / (n - 1)
+    # Convex combination and clamping preserve strict order and limit drift.
+    return (frames + 0.5 * np.interp(frames, axis, np.clip(displacement, -bound, bound))).tolist()
+
+
+def _swept_audit(directory: Path, sampled: dict[str, Any]) -> dict[str, Any]:
+    """Continuous vertex/face and edge/edge checks over linearized subintervals."""
+    import ipctk as ipc
+
+    hits = {j for j, _ in sampled["events"]}
+    total = sampled["samples"] - 1
+    known = {j for t in hits for j in (t - 1, t) if 0 <= j < total}
+    extra = []
+    tested = 0
+    # Force a native patch filter. A Python callback here can deadlock under parallel broad phase.
+    for f in sorted(directory.glob("sweep*.npz")):
+        with np.load(f, allow_pickle=False) as batch:
+            x = batch["x"]
+            faces = np.asfortranarray(batch["faces"], dtype=np.int32)
+            patch = batch["patch"]
+            edges = np.unique(np.sort(faces[:, [[0, 1], [0, 2], [1, 2]]].reshape(-1, 2), axis=1), axis=0)
+            mesh = ipc.CollisionMesh(np.asfortranarray(x[0, 0]), np.asfortranarray(edges), faces)
+            mesh.can_collide = ipc.make_vertex_patches_filter(patch)
+            for j, (a, b) in zip(batch["ticks"], x, strict=True):
+                tested += 1
+                if not ipc.is_step_collision_free(mesh, np.asfortranarray(a), np.asfortranarray(b)):
+                    extra.append(int(j))
+    unknown = sampled["topology_changes"]
+    return dict(
+        method="ipctk-linear",
+        intervals=total,
+        endpoint_intersections=len(known),
+        extra_intervals=extra,
+        tested=tested,
+        unknown=unknown,
+        flagged=len(known) + len(extra),
+    )
+
+
+def run_interaction_pass(
+    blend_path: str | Path,
+    out_dir: str | Path,
+    contract: dict[str, Any],
+    *,
+    blender_bin: str | None = None,
+    substeps: int = 4,
+    propose: bool = False,
+    clock: list[float] | None = None,
+    timeout: float = 180.0,
+) -> dict[str, Any]:
+    """Run dense geometric replay and native free-body checks in an isolated Blender process.
+
+    A proposal is always a separate file. Its measurements must be obtained with a second pass.
+    """
+    root = Path(out_dir).resolve()
+    root.mkdir(exist_ok=True, parents=True)
+    blend = Path(blend_path).resolve()
+    if not blend.is_file():
+        raise FileNotFoundError(blend)
+    if propose and (root / "result.blend").resolve() == blend:
+        raise ValueError("Use a separate output directory")
+    sweep = importlib.util.find_spec("ipctk") is not None
+    settings = dict(contract=contract, substeps=substeps, propose=propose, clock=clock, sweep=sweep)
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        scratch = Path(temp)
+        config = scratch / "replay_request.json"
+        config.write_text(json.dumps(settings, allow_nan=False))
+        paths = resolve_runtime_paths(blender_bin)
+        cmd = [
+            paths.blender_bin,
+            "--background",
+            "--threads",
+            "2",
+            "--factory-startup",
+            "--disable-autoexec",
+            "--python-exit-code",
+            "2",
+            str(blend),
+            "--python",
+            str(Path(__file__).with_name("blender_audit.py")),
+            "--",
+            "--interaction-request",
+            str(config),
+        ]
+        raw = scratch / "interaction.json"
+        raw.unlink(missing_ok=True)
+        p = subprocess.run(
+            cmd, env=build_headless_blender_env(paths.blender_bin), capture_output=True, text=True, timeout=timeout
+        )
+        if p.returncode or not raw.is_file():
+            raise RuntimeError(f"Interaction replay failed ({p.returncode}): {p.stderr[-1500:]} {p.stdout[-350:]}")
+        result = json.loads(raw.read_text())
+        if sweep:
+            result["swept"] = _swept_audit(scratch, result)
+        if propose:
+            (scratch / "result.blend").replace(root / "result.blend")
+        config.replace(root / "replay_request.json")
+    raw = root / "interaction.json"
+    result["blend_sha256"] = hashlib.sha256(blend.read_bytes()).hexdigest()
+    raw.write_text(json.dumps(result))
+    return result
+
+
+def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
+    contacts = [entry for group in data["contacts"] for entry in group]
+    held = sum(p["held"] for p in data["probes"])
+    return dict(
+        swept=data.get("swept"),
+        samples=data["samples"],
+        crossings=data["crossings"],
+        first_events=data["events"][:3],
+        substeps=data["substeps"],
+        start=data["start"],
+        paired=sum(row[3] for row in contacts),
+        expected=len(contacts),
+        held=held,
+        followed=sum(bool(p.get("moving", {}).get("held")) for p in data["probes"]),
+        probes=data["probes"],
+        unobserved=sum(not g for g in data["contacts"]),
+    )

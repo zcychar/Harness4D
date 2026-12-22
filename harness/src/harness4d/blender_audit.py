@@ -20,11 +20,14 @@ from __future__ import annotations
 import json
 import math
 import sys
+from functools import cached_property
+from itertools import combinations
 from pathlib import Path
 
 import bmesh
 import bpy
 import mathutils
+import numpy as np
 from mathutils.bvhtree import BVHTree
 
 # Six slightly jittered unit directions to avoid exact triangle-edge degeneracy in parity raycasts
@@ -371,7 +374,9 @@ def run_check() -> None:
         init_mats = {o.name: o.evaluated_get(depsgraph).matrix_world.copy() for o in objs}
         moving_pairs: set[tuple[str, str]] = set()
 
-        probe_frames = sorted(list({f_start, (f_start + f_end) // 2, f_end} | set(all_frames[:: max(1, len(all_frames) // 8)])))
+        probe_frames = sorted(
+            list({f_start, (f_start + f_end) // 2, f_end} | set(all_frames[:: max(1, len(all_frames) // 8)]))
+        )
         for pf in probe_frames:
             scene.frame_set(pf)
             depsgraph.update()
@@ -396,8 +401,22 @@ def run_check() -> None:
                 o2 = scene.objects[n2].evaluated_get(depsgraph)
                 c1 = [o1.matrix_world @ mathutils.Vector(c) for c in o1.bound_box]
                 c2 = [o2.matrix_world @ mathutils.Vector(c) for c in o2.bound_box]
-                b1 = (min(p.x for p in c1), max(p.x for p in c1), min(p.y for p in c1), max(p.y for p in c1), min(p.z for p in c1), max(p.z for p in c1))
-                b2 = (min(p.x for p in c2), max(p.x for p in c2), min(p.y for p in c2), max(p.y for p in c2), min(p.z for p in c2), max(p.z for p in c2))
+                b1 = (
+                    min(p.x for p in c1),
+                    max(p.x for p in c1),
+                    min(p.y for p in c1),
+                    max(p.y for p in c1),
+                    min(p.z for p in c1),
+                    max(p.z for p in c1),
+                )
+                b2 = (
+                    min(p.x for p in c2),
+                    max(p.x for p in c2),
+                    min(p.y for p in c2),
+                    max(p.y for p in c2),
+                    min(p.z for p in c2),
+                    max(p.z for p in c2),
+                )
                 if _bbox_intersects(b1, b2, margin=0.01):
                     hx = 0.5 * (max(b1[0], b2[0]) + min(b1[1], b2[1]))
                     hy = 0.5 * (max(b1[2], b2[2]) + min(b1[3], b2[3]))
@@ -498,7 +517,9 @@ def run_check() -> None:
                 zs = [v.z for v in verts_v]
                 bbox = (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
                 diag = math.sqrt((bbox[1] - bbox[0]) ** 2 + (bbox[3] - bbox[2]) ** 2 + (bbox[5] - bbox[4]) ** 2)
-                centroid = mathutils.Vector(((bbox[0] + bbox[1]) * 0.5, (bbox[2] + bbox[3]) * 0.5, (bbox[4] + bbox[5]) * 0.5))
+                centroid = mathutils.Vector(
+                    ((bbox[0] + bbox[1]) * 0.5, (bbox[2] + bbox[3]) * 0.5, (bbox[4] + bbox[5]) * 0.5)
+                )
 
                 stride = max(1, len(verts_v) // 48)
                 sample_verts = verts_v[::stride][:48]
@@ -591,7 +612,9 @@ def run_check() -> None:
                             penetration_threshold_m=penetration_threshold_m,
                             check_solid_containment=check_solid_containment,
                         )
-                        if kind is not None and (best_kind is None or depth > best_depth or kind == "SOLID_CONTAINMENT"):
+                        if kind is not None and (
+                            best_kind is None or depth > best_depth or kind == "SOLID_CONTAINMENT"
+                        ):
                             best_kind = kind
                             best_depth = max(best_depth, depth)
                             best_xyz = p_xyz
@@ -702,7 +725,9 @@ def run_check() -> None:
 
     # Compile sorted exceptions list
     exceptions: list[dict] = []
-    for ev in sorted(pair_events.values(), key=lambda x: (-10.0 if x["kind"] == "SOLID_CONTAINMENT" else 0.0, -x["max_depth_m"])):
+    for ev in sorted(
+        pair_events.values(), key=lambda x: (-10.0 if x["kind"] == "SOLID_CONTAINMENT" else 0.0, -x["max_depth_m"])
+    ):
         exceptions.append(
             {
                 "kind": ev["kind"],
@@ -728,8 +753,7 @@ def run_check() -> None:
         )
 
     contact_schedule = [
-        {"pair": k, "intervals": _compress_frame_intervals(v)}
-        for k, v in sorted(contact_frames_map.items())
+        {"pair": k, "intervals": _compress_frame_intervals(v)} for k, v in sorted(contact_frames_map.items())
     ]
 
     # Choose up to 4 diagnostic frames (start, worst exception / peak motion, mid/second event, end)
@@ -870,20 +894,14 @@ def run_check() -> None:
     n_total_f = max(1, len(all_frames))
     violation_rate = float(len(frames_with_any_violation)) / float(n_total_f)
     solid_containment_frames = sorted(
-        {
-            f_i
-            for ev in pair_events.values()
-            if ev["kind"] == "SOLID_CONTAINMENT"
-            for f_i in ev["frames"]
-        }
+        {f_i for ev in pair_events.values() if ev["kind"] == "SOLID_CONTAINMENT" for f_i in ev["frames"]}
     )
     moving_groups = [
-        g
-        for g, tr in group_trajectories.items()
-        if len(tr) >= 2 and max(math.dist(tr[0], p) for p in tr[1:]) > 0.015
+        g for g, tr in group_trajectories.items() if len(tr) >= 2 and max(math.dist(tr[0], p) for p in tr[1:]) > 0.015
     ]
 
     payload = {
+        "interaction_contract": scene.get("interaction_contract"),
         "film_transparent": bool(scene.render.film_transparent),
         "projected": {g: [v.get(t, [None, None]) for t in all_frames] for g, v in projected.items()},
         "frame_range": [f_start, f_end],
@@ -910,12 +928,477 @@ def run_check() -> None:
         "status": (
             "empty_scene"
             if len(groups) == 0
-            else ("needs_refinement" if (violation_rate > 0.10 or any(e["kind"] == "SOLID_CONTAINMENT" for e in exceptions)) else "clean")
+            else (
+                "needs_refinement"
+                if (violation_rate > 0.10 or any(e["kind"] == "SOLID_CONTAINMENT" for e in exceptions))
+                else "clean"
+            )
         ),
     }
     (out_dir / "raw_check.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print("CHECK4D_OK " + json.dumps({"status": payload["status"], "violation_frame_rate": payload["violation_frame_rate"]}))
+    print(
+        "CHECK4D_OK "
+        + json.dumps({"status": payload["status"], "violation_frame_rate": payload["violation_frame_rate"]})
+    )
+
+
+class _SweepBuffer:
+    """Bounded chunks of moving surface pairs. Use swept AABBs only to prove separation."""
+
+    def __init__(self, out, group, pairs):
+        self.out = out
+        self.pairs = pairs
+        self.group = group
+        self.previous = None
+        self.layout = None
+        self.buffer = []
+        self.unknown = []
+
+    def flush(self):
+        if not self.buffer:
+            return
+        ticks, x = zip(*self.buffer)
+        np.savez(self.out / f"sweep{ticks[0]}.npz", ticks=ticks, x=x, patch=self.patch, faces=self.faces)
+        self.buffer = []
+
+    def add(self, j, meshes, hits):
+        if hits:
+            self.previous = None
+            return
+        points = np.vstack([s.xyz for s in meshes.values()])
+        bounds = {k: (s.lo, s.hi) for k, s in meshes.items()}
+        layout = []
+        for s in meshes.values():
+            loops = np.empty(len(s.mesh.loops), dtype=np.int32)
+            s.mesh.loops.foreach_get("vertex_index", loops)
+            sizes = np.empty(len(s.mesh.polygons), dtype=np.int32)
+            s.mesh.polygons.foreach_get("loop_total", sizes)
+            layout.append((len(s.xyz), loops.tobytes(), sizes.tobytes()))
+        if layout != self.layout:
+            self.flush()
+            if self.previous is not None:
+                self.unknown.append(j - 1)
+            self.previous = None
+            self.layout = layout
+            self.patch = np.repeat(list(self.group.values()), [len(o.xyz) for o in meshes.values()]).astype(np.int32)
+            start = 0
+            faces = []
+            for s in meshes.values():
+                faces.append(np.asarray(s.faces, dtype=np.int32).reshape(-1, 3) + start)
+                start += len(s.xyz)
+            self.faces = np.vstack(faces)
+        if self.previous is not None:
+            prev, box = self.previous
+            lo = {k: np.minimum(box[k][0], bounds[k][0]) for k in meshes}
+            hi = {k: np.maximum(box[k][1], bounds[k][1]) for k in meshes}
+            if any(np.all(hi[a] >= lo[b]) and np.all(hi[b] >= lo[a]) for a, b in self.pairs):
+                self.buffer.append((j - 1, (prev, points)))
+                if len(self.buffer) * points.nbytes >= 16000000 or len(self.buffer) >= 128:
+                    self.flush()
+        self.previous = points, bounds
+
+
+class _Surface:
+    """Lazily build the triangle index after rejecting separated bounding boxes."""
+
+    def __init__(self, obj, graph):
+        obj = obj.evaluated_get(graph)
+        mesh = obj.data
+        p = np.empty((len(mesh.vertices), 3), dtype=np.float32)
+        mesh.vertices.foreach_get("co", p.ravel())
+        matrix = np.asarray(obj.matrix_world)
+        self.xyz = p @ matrix[:3, :3].T + matrix[:3, 3]
+        self.lo = self.xyz.min(0)
+        self.hi = self.xyz.max(0)
+        self.center = self.xyz.mean(0)
+        self.size = float(np.linalg.norm(self.hi - self.lo))
+        self.mesh = mesh
+        self._bvh = None
+
+    @cached_property
+    def faces(self):
+        self.mesh.calc_loop_triangles()
+        faces = np.empty((len(self.mesh.loop_triangles), 3), dtype=np.int32)
+        self.mesh.loop_triangles.foreach_get("vertices", faces.ravel())
+        return faces.tolist()
+
+    def tree(self, offset=None):
+        if offset is not None:
+            return BVHTree.FromPolygons((self.xyz + offset).tolist(), self.faces, all_triangles=True)
+        if self._bvh is None:
+            self._bvh = BVHTree.FromPolygons(self.xyz.tolist(), self.faces, all_triangles=True)
+        return self._bvh
+
+    def intersects(self, other):
+        if np.any(self.hi < other.lo) or np.any(other.hi < self.lo):
+            return False
+        return bool(self.tree().overlap(other.tree()))
+
+    def snapshot(self):
+        return (self.xyz.copy(), self.faces)
+
+
+def _clearance(body, pad):
+    """Bidirectional vertex-surface distance upper bound; a crossing never counts as contact."""
+    if body.intersects(pad):
+        return -1.0, None
+    best = float("inf")
+    delta = None
+    for a, b, sign in [(pad, body, 1), (body, pad, -1)]:
+        tree = b.tree()
+        for point in a.xyz:
+            target, _, _, dist = tree.find_nearest(point)
+            if target is not None and dist < best:
+                best = dist
+                delta = sign * (np.asarray(target) - point)
+    if delta is None:
+        raise ValueError("Contact surfaces require nonempty faces")
+    return float(best), delta
+
+
+def _pad_offset(body, pad, other, measure, tolerance):
+    gap, direction = measure
+    limit = min(0.25 * pad.size, 0.065 * body.size)
+    if 0 <= gap <= 0.1 * tolerance:
+        return np.zeros(3)
+    if gap > 0:
+        if gap > limit:
+            return np.zeros(3)
+        vector = direction * (1 - 0.05 * tolerance / gap)
+        if not pad.tree(vector).overlap(body.tree()):
+            return vector
+        return np.zeros(3)
+    # Search for the smallest separating adjustment along the opposed axis.
+    axis = pad.center - other.center
+    axis /= max(np.linalg.norm(axis), 1e-10)
+    solutions = []
+    for sign in (-1, 1):
+        v = sign * axis
+        if pad.tree(v * limit).overlap(body.tree()):
+            continue
+        lo, hi = 0.0, limit
+        for _ in range(10):
+            mid = (lo + hi) / 2
+            if pad.tree(v * mid).overlap(body.tree()):
+                lo = mid
+            else:
+                hi = mid
+        solutions.append(v * min(limit, hi + 0.05 * tolerance))
+    return min(solutions, key=np.linalg.norm, default=np.zeros(3))
+
+
+def _moving_probe(scene, graph, grasp, window, units):
+    """Sample a contiguous authored hold. Fit each observed transform before running a free payload."""
+    frames = sorted(set(window))
+    runs = np.split(frames, np.flatnonzero(np.diff(frames) != 1) + 1)
+    longest = max(runs, key=len)
+    fps = scene.render.fps / scene.render.fps_base
+    if len(longest) < 2:
+        return None
+    # Use only the available interval; do not extrapolate beyond release.
+    count = min(12, int(48 * (len(longest) - 1) / fps))
+    if count < 2:
+        return None
+    t0 = float(longest[0] + longest[-1]) / 2 - 0.5 * count * fps / 48
+    sequence = []
+    worst = 0.0
+    for j in range(count + 1):
+        t = t0 + j * fps / 48
+        scene.frame_set(int(np.floor(t)), subframe=float(t % 1))
+        surfaces = [_Surface(scene.objects[n], graph) for n in grasp]
+        if j == 0:
+            snapshot = [s.snapshot() for s in surfaces]
+        poses = []
+        for s, (points, _) in zip(surfaces, snapshot, strict=True):
+            if s.xyz.shape != points.shape:
+                return None
+            x = points - points.mean(0)
+            y = s.xyz - s.center
+            u, _, vt = np.linalg.svd(x.T @ y)
+            u[:, 2] *= np.linalg.det(u @ vt)
+            rot = u @ vt
+            worst = max(worst, float(np.linalg.norm(x @ rot - y, axis=1).max()) * units * 1000)
+            poses.append((s.center, rot.T))
+        sequence.append(poses)
+    return dict(snapshot=snapshot, sequence=sequence, start=t0, max_shape_error_mm=worst)
+
+
+def _run_probes(snapshots, grips, windows, scene, graph, units):
+    # Native physics resets Blender; collect every evaluated surface before that reset.
+    recordings = {i: _moving_probe(scene, graph, grips[i], windows[i], units) for i in snapshots}
+    tests = []
+    for i, (_, f, state) in snapshots.items():
+        test = dict(grasp=i, frame=f, **_hold_probe(state, units))
+        record = recordings[i]
+        if record is None:
+            test["moving"] = {"status": "insufficient_interval_or_topology_change"}
+        elif record["max_shape_error_mm"] > 0.5:
+            test["moving"] = {"status": "nonrigid", "max_shape_error_mm": record["max_shape_error_mm"]}
+        else:
+            test["moving"] = dict(
+                status="evaluated",
+                start=record["start"],
+                max_shape_error_mm=record["max_shape_error_mm"],
+                **_hold_probe(record["snapshot"], units, record["sequence"]),
+            )
+        tests.append(test)
+    return tests
+
+
+def _hold_probe(snapshot, units, sequence=None):
+    """Isolated gravity test, no driver on the payload, no ground or stabilizer."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.fps = 48
+    bpy.ops.rigidbody.world_add()
+    world = scene.rigidbody_world
+    world.substeps_per_frame = 20
+    world.solver_iterations = 40
+    world.use_split_impulse = True
+    scale = 10 * units
+    scene.gravity = (0, 0, -98.1)
+    origin = snapshot[0][0].mean(0)
+    actors = []
+    for index, (xyz, faces) in enumerate(snapshot):
+        center = xyz.mean(0)
+        me = bpy.data.meshes.new("probe")
+        me.from_pydata(((xyz - center) * scale).tolist(), [], faces)
+        me.update()
+        obj = bpy.data.objects.new("probe", me)
+        scene.collection.objects.link(obj)
+        obj.location = (center - origin) * scale
+        bpy.ops.object.select_all(action="DESELECT")
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.rigidbody.object_add()
+        rb = obj.rigid_body
+        rb.type = "ACTIVE" if index == 0 else "PASSIVE"
+        rb.collision_shape = "MESH"
+        rb.mass = 0.06
+        rb.friction = 0.8
+        rb.restitution = 0
+        rb.use_margin = True
+        rb.collision_margin = 0.0015
+        rb.use_deactivation = False
+        if sequence is not None and index > 0:
+            rb.kinematic = True
+            obj.rotation_mode = "QUATERNION"
+            for step, poses in enumerate(sequence, 1):
+                p, rot = poses[index]
+                obj.location = (p - origin) * scale
+                q = mathutils.Matrix(rot).to_quaternion()
+                q.make_compatible(obj.rotation_quaternion)
+                obj.rotation_quaternion = q
+                obj.keyframe_insert(data_path="location", frame=step)
+                obj.keyframe_insert(data_path="rotation_quaternion", frame=step)
+            obj.location = (center - origin) * scale
+            obj.rotation_quaternion = (1, 0, 0, 0)
+        actors.append(obj)
+    positions = []
+    steps = 12 if sequence is None else len(sequence) - 1
+    for frame in range(1, steps + 2):
+        scene.frame_set(frame)
+        obj = actors[0].evaluated_get(bpy.context.evaluated_depsgraph_get())
+        positions.append(np.array(obj.matrix_world.translation))
+    reference = positions[0] if sequence is None else np.array([(p[0][0] - origin) * scale for p in sequence])
+    drift = np.linalg.norm(np.array(positions) - reference, axis=1) * 100
+    return dict(
+        duration_s=steps / 48, max_drift_mm=float(max(drift)), held=bool(max(drift) <= 2), engine=bpy.app.version_string
+    )
+
+
+def _key_pad_offsets(scene, corrections):
+    for name, records in corrections.items():
+        obj = scene.objects[name]
+        if obj.constraints or obj.parent_type != "OBJECT":
+            raise ValueError("Correction requires unconstrained object parenting")
+        if obj.animation_data and obj.animation_data.action:
+            obj.animation_data.action = obj.animation_data.action.copy()
+        # Maintain the original local delta outside the contact window.
+        keys = []
+        for f in range(scene.frame_start, scene.frame_end + 1):
+            scene.frame_set(f)
+            local = np.asarray(obj.delta_location)
+            delta = records.get(f, np.zeros(3))
+            if obj.parent:
+                basis = np.asarray((obj.parent.matrix_world @ obj.matrix_parent_inverse).to_3x3())
+                delta = np.linalg.solve(basis, delta)
+            keys.append((f, local + delta))
+        for f, value in keys:
+            obj.delta_location = value
+            obj.keyframe_insert(data_path="delta_location", frame=f)
+
+
+def _motion_curves(scene):
+    seen = set()
+    for obj in scene.objects:
+        if obj.type in ("CAMERA", "LIGHT") or not obj.animation_data:
+            continue
+        action = obj.animation_data.action
+        if not action or action in seen:
+            continue
+        seen.add(action)
+        if hasattr(action, "layers"):
+            curves = [
+                c for layer in action.layers for strip in layer.strips for bag in strip.channelbags for c in bag.fcurves
+            ]
+        else:
+            curves = action.fcurves
+        for c in curves:
+            if (
+                c.data_path in {"location", "delta_location", "rotation_quaternion", "rotation_euler", "scale"}
+                and len(c.keyframe_points) > 1
+                and not c.modifiers
+            ):
+                yield c
+
+
+def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
+    groups = contract["groups"]
+    grips = contract.get("grasps", [])
+    group = {n: i for i, g in enumerate(groups) for n in g}
+    if len(groups) < 2 or any(not g for g in groups) or len(group) != sum(map(len, groups)):
+        raise ValueError("Expected at least two disjoint, nonempty physical assemblies")
+    for name in group:
+        if not isinstance(name, str) or scene.objects[name].type != "MESH":
+            raise ValueError("Each role must reference an existing mesh")
+    for body, left, right in grips:
+        if len({body, left, right}) < 3 or group[body] in (group[left], group[right]):
+            raise ValueError("Expected a separate payload and two distinct contact faces")
+    pairs = [(a, b) for a, b in combinations(group, 2) if group[a] != group[b]]
+    start, end = scene.frame_start, scene.frame_end
+    if end < start or substeps not in range(1, 129):
+        raise ValueError("Invalid timeline or subdivision")
+    graph = bpy.context.evaluated_depsgraph_get()
+    units = scene.unit_settings.scale_length
+    tolerance = 0.002 / units
+    windows = contract.get("windows")
+    if windows is not None and len(windows) != len(grips):
+        raise ValueError("Invalid contact windows")
+
+    def surfaces(t):
+        scene.frame_set(int(np.floor(t)), subframe=float(t % 1))
+        return {k: _Surface(scene.objects[k], graph) for k in group}
+
+    def crossing(s):
+        return [(a, b) for a, b in pairs if s[a].intersects(s[b])]
+
+    events = []
+    gaps = [[] for _ in grips]
+    snapshots = {}
+    candidates = {}
+    corrections = {}
+    prev = {}
+    ccd = _SweepBuffer(out_dir, group, pairs) if sweep else None
+    pending = [[] for _ in grips]
+    for j in range((end - start) * substeps + 1):
+        t = start + j / substeps
+        meshes = surfaces(t)
+        hits = crossing(meshes)
+        if ccd:
+            ccd.add(j, meshes, hits)
+        if hits:
+            events.append([j, hits])
+        if j % substeps or not grips:
+            continue
+        f = start + j // substeps
+        for i, (target, left, right) in enumerate(grips):
+            body, a, b = [meshes[k] for k in (target, left, right)]
+            p, q = _clearance(body, a), _clearance(body, b)
+            motion = 0 if i not in prev else float(np.linalg.norm(body.center - prev[i]))
+            prev[i] = body.center
+            near = max(p[0], q[0]) <= 0.2 * body.size
+            engaged = f in windows[i] if windows is not None else near and motion > body.size * 1e-4
+            if not engaged:
+                continue
+            pending[i].append(f)
+            bilateral = all(0 <= dist <= tolerance for dist in [p[0], q[0]])
+            gaps[i].append([f, p[0] * units if p[0] >= 0 else None, q[0] * units if q[0] >= 0 else None, bilateral])
+            forced = contract.get("probe_frames", {}).get(str(i))
+            if (forced == f) or (forced is None and (i not in snapshots or motion > snapshots[i][0])):
+                snapshots[i] = (motion, f, [obj.snapshot() for obj in [body, a, b]])
+            if propose:
+                for name, pad, peer, measure in [(left, a, b, p), (right, b, a, q)]:
+                    key = (name, f)
+                    distance = max(0, p[0]) + max(0, q[0])
+                    if key not in candidates or distance < candidates[key][0]:
+                        candidates[key] = (distance, _pad_offset(body, pad, peer, measure, tolerance))
+    if ccd:
+        ccd.flush()
+    # Snapshot driver trajectories before changing the action in proposal mode.
+    fixed = []
+    if propose:
+        for (name, f), (_, vec) in candidates.items():
+            if np.linalg.norm(vec) > 1e-9:
+                corrections.setdefault(name, {})[f] = vec
+        _key_pad_offsets(scene, corrections)
+        # Replace interpolation only on transient crossings, preserving frame endpoints.
+        ticks = {j for j, _ in events}
+        intervals = {
+            j // substeps
+            for j in ticks
+            if j % substeps and j // substeps * substeps not in ticks and (j // substeps + 1) * substeps not in ticks
+        }
+        frames = np.arange(start, end + 1)
+        if clock is None:
+            clock = frames
+        clock = np.asarray(clock, dtype=float)
+        if (
+            clock.shape != frames.shape
+            or not np.isfinite(clock).all()
+            or np.any(np.diff(clock) <= 0)
+            or clock[0] != start
+            or clock[-1] != end
+        ):
+            raise ValueError("Expected a monotone, endpoint-preserving time map")
+        curves = list(_motion_curves(scene))
+        if intervals or not np.array_equal(clock, frames):
+            samples = np.linspace(start, end, (end - start) * substeps + 1)
+            old_times = np.interp(samples, frames, clock)
+            for curve in curves:
+                values = np.array([curve.evaluate(float(t)) for t in old_times])
+                for k in intervals:
+                    lo = k * substeps
+                    values[lo : lo + substeps + 1] = np.linspace(values[lo], values[lo + substeps], substeps + 1)
+                keys = curve.keyframe_points
+                keys.clear()
+                keys.add(len(samples))
+                keys.foreach_set("co", np.column_stack([samples, values]).astype("float32").ravel())
+                for key in keys:
+                    key.interpolation = "LINEAR"
+                curve.update()
+            fixed = sorted(start + k for k in intervals)
+        scene.frame_set(start)
+        dest = out_dir / "result.blend"
+        if dest.resolve() == Path(bpy.data.filepath).resolve():
+            raise ValueError("Cannot overwrite parent")
+        bpy.ops.wm.save_as_mainfile(filepath=str(dest.resolve()), compress=True, copy=True)
+    if propose:
+        # The proposal has its own verification pass. Only static parent snapshots are valid here.
+        tests = [dict(grasp=i, frame=f, **_hold_probe(state, units)) for i, (_, f, state) in snapshots.items()]
+    else:
+        tests = _run_probes(snapshots, grips, pending, scene, graph, units)
+    return dict(
+        samples=(end - start) * substeps + 1,
+        substeps=substeps,
+        start=start,
+        crossings=len(events),
+        topology_changes=ccd.unknown if ccd else [],
+        events=events,
+        windows=pending,
+        contacts=gaps,
+        probes=tests,
+        edited_frames={k: len(v) for k, v in corrections.items()},
+        linear_intervals=fixed,
+    )
 
 
 if __name__ == "__main__":
-    run_check()
+    request = _parse_cli_args().get("interaction-request")
+    if request:
+        path = Path(request)
+        data = json.loads(path.read_text())
+        result = _replay(bpy.context.scene, out_dir=path.parent, **data)
+        (path.parent / "interaction.json").write_text(json.dumps(result, allow_nan=False))
+    else:
+        run_check()

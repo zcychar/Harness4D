@@ -55,7 +55,16 @@ def probe_video_duration(video_path: Path) -> tuple[float, int, float]:
             return round(n_frames / fps, 3), n_frames, fps
 
     res = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(video_path),
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -84,7 +93,9 @@ def parse_frames_request(content: str, duration: float, *, max_frames: int = 32)
     return sorted({round(max(0.0, min(t, max_t)), 3) for t in nums})[:max_frames]
 
 
-def extract_video_frames_jpeg(video_path: Path, timestamps: list[float], out_dir: Path) -> list[tuple[float, int, Path]]:
+def extract_video_frames_jpeg(
+    video_path: Path, timestamps: list[float], out_dir: Path
+) -> list[tuple[float, int, Path]]:
     """Extract requested timestamps into JPEG images using OpenCV."""
     import cv2
     from PIL import Image
@@ -254,6 +265,7 @@ def run_episode(
     checks_run = 0
     reviewed_blend_sha: str | None = None
     last_lock_passed = True
+    last_grip_passed = True
     last_check_summary: dict[str, Any] | None = None
     done = False
     error_msg: str | None = None
@@ -323,7 +335,9 @@ def run_episode(
             exec_res = sandbox.exec(cmd_str, timeout=cfg.sandbox.exec_timeout_s)
             combined = exec_res.stdout + (f"\n[stderr]\n{exec_res.stderr}" if exec_res.stderr else "")
             feedback_parts.append(
-                text_part(f"[bash exit={exec_res.returncode}]\n{_truncate_output(combined, cfg.sandbox.max_stdout_chars)}")
+                text_part(
+                    f"[bash exit={exec_res.returncode}]\n{_truncate_output(combined, cfg.sandbox.max_stdout_chars)}"
+                )
             )
 
         blend_sha_now = _file_sha256(ws_output_blend)
@@ -349,12 +363,20 @@ def run_episode(
                         reviewed_blend_sha = blend_sha_now
                         lock_info = chk.get("entity_lock")
                         last_lock_passed = True if lock_info is None else bool(lock_info.get("passed"))
+                        interaction = chk.get("interaction") or {}
+                        probes = interaction.get("probes", [])
+                        last_grip_passed = (
+                            not interaction.get("unobserved")
+                            and all(p["held"] and p.get("moving", {}).get("held", False) for p in probes)
+                            and interaction.get("expected", 0) == interaction.get("paired", 0)
+                        )
                         last_check_summary = {
                             "status": chk.get("status"),
                             "blend_sha256": blend_sha_now,
                             "violation_frame_rate": chk.get("violation_frame_rate"),
                             "solid_containment_frame_rate": chk.get("solid_containment_frame_rate"),
                             "entity_lock": lock_info,
+                            "interaction": chk.get("interaction"),
                             "visual_audit": chk.get("visual_audit"),
                             "num_exceptions": len(chk.get("exceptions", [])),
                             "moving_groups": chk.get("moving_groups", []),
@@ -376,11 +398,20 @@ def run_episode(
 
         if wants_done:
             if frames_seen == 0:
-                feedback_parts.append(text_part("[gate] Inspect the source video with a ```frames block before finishing."))
+                feedback_parts.append(
+                    text_part("[gate] Inspect the source video with a ```frames block before finishing.")
+                )
             elif blend_sha_now is None:
                 feedback_parts.append(text_part("[gate] `/workspace/output/result.blend` has not been created yet."))
             elif has_check and cfg.loop.require_verified_sha_for_done and reviewed_blend_sha != blend_sha_now:
                 feedback_parts.append(text_part("[gate] Run ```check4d and review its report before replying `DONE`."))
+            elif has_check and not last_grip_passed:
+                feedback_parts.append(
+                    text_part(
+                        "[gate] A declared grasp remains unresolved. Inspect pad gaps, intersections and the free payload probes. "
+                        "Correct the contact geometry or timing without removing roles, then run check4d again."
+                    )
+                )
             elif has_check and cfg.verification.enable_entity_lock and not last_lock_passed:
                 feedback_parts.append(
                     text_part(
@@ -400,11 +431,16 @@ def run_episode(
     slim_log = [
         {
             "role": msg["role"],
-            "parts": [p["text"] if p["kind"] == "text" else f"<image:{p.get('media_type', 'image/jpeg')}>" for p in msg["parts"]],
+            "parts": [
+                p["text"] if p["kind"] == "text" else f"<image:{p.get('media_type', 'image/jpeg')}>"
+                for p in msg["parts"]
+            ],
         }
         for msg in messages
     ]
-    (work_log_dir / "conversation_slim.json").write_text(json.dumps(slim_log, indent=2, ensure_ascii=False), encoding="utf-8")
+    (work_log_dir / "conversation_slim.json").write_text(
+        json.dumps(slim_log, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
 
     meta_out = {
         "scene_name": scene_name,
