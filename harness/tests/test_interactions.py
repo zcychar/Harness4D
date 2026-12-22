@@ -4,6 +4,50 @@ import pytest
 from harness4d.check import align_source_motion, run_interaction_pass, summarize_interactions
 
 
+def test_contact_feedback_needs_witness_and_preserves_entry():
+    from harness4d.check import _contact_feedback
+
+    contract = dict(groups=[["load"], ["a", "b"]], grasps=[["load", "a", "b"]], windows=[[2, 3, 4, 5]])
+    record = dict(
+        status="evaluated",
+        started_open=True,
+        on_time=True,
+        contact_volume={"complete": True},
+        rate=48,
+        first=2,
+        start=2,
+        end=5,
+        begin=1,
+        grasp=0,
+        interval=0,
+        max_angle_deg=1.0,
+        roles=["load", "a", "b"],
+        poses=[[{"xyz": [0, 0, -0.01]}] for _ in range(9)],
+        reference_mm=np.zeros((9, 3)).tolist(),
+    )
+    trace = dict(
+        blend_sha256="a",
+        context=True,
+        records=[record],
+        settings=dict(trace=True, context=True, rate=48, contract=contract),
+    )
+    result = _contact_feedback(trace, contract, "a")
+    assert result[0]["fps"] == 24
+    err = np.asarray(result[0]["errors_mm"])
+    assert err.shape == (4, 3) and np.all(err[0] == 0) and np.all(err[:, :2] == 0)
+    assert 0.5 < err[-1, 2] < 1.5
+    with pytest.raises(ValueError, match="Stale"):
+        _contact_feedback(trace, contract, "b")
+    with pytest.raises(ValueError, match="roles"):
+        _contact_feedback(trace, dict(contract, windows=[[2, 3, 4]]), "a")
+    for change in ({"started_open": False}, {"contact_volume": {"complete": False}}, {"max_angle_deg": 35.0}):
+        assert not _contact_feedback(dict(trace, records=[record | change]), contract, "a")
+    with pytest.raises(ValueError, match="coordinates"):
+        _contact_feedback(dict(trace, records=[record | dict(poses=record["poses"][:-1])]), contract, "a")
+    with pytest.raises(ValueError, match="Repeated"):
+        _contact_feedback(dict(trace, records=[record, record]), contract, "a")
+
+
 def test_alignment_preserves_time_and_bounds():
     rng = np.random.default_rng(9)
     a = rng.integers(0, 255, (19, 20, 32, 3), dtype=np.uint8)

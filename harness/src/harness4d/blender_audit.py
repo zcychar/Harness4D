@@ -3160,12 +3160,114 @@ def _joint_repair(scene, spec):
     return records
 
 
+def _feedback_offsets(scene, spec, span):
+    """Shift the whole tool tangentially and, optionally, seat the links symmetrically."""
+    body, left, right = spec["grasps"][span["grasp"]]
+    group = next(g for g in spec["groups"] if left in g)
+    if right not in group or body in group:
+        raise ValueError("Need one actuator and an independent load")
+    graph = bpy.context.evaluated_depsgraph_get()
+    fps = scene.render.fps / scene.render.fps_base
+    scale = scene.unit_settings.scale_length * 1000
+    if abs(fps - span["fps"]) > 1e-5:
+        raise ValueError("Unexpected feedback clock")
+    lo, hi = span["start"], span["end"]
+    scene.frame_set(lo)
+    for name in group:
+        member = scene.objects[name]
+        if (
+            member.constraints
+            or member.parent_type != "OBJECT"
+            or (member.parent and member.parent.name in group)
+            or (member.animation_data and member.animation_data.drivers)
+        ):
+            raise ValueError("Unsupported actuator hierarchy")
+        # A previous clearance edit may already occupy the delta channels.
+        # _key_pad_offsets adds to their values; refuse sparsely animated channels.
+        if member.animation_data and member.animation_data.action:
+            expected = set(range(scene.frame_start, scene.frame_end + 1))
+            for curve in _motion_curves(scene):
+                if curve.id_data == member.animation_data.action and curve.data_path == "delta_location":
+                    if {p.co.x for p in curve.keyframe_points} != expected:
+                        raise ValueError("Sparse actuator offset")
+    parts = {n: _Surface(scene.objects[n], graph) for n in group}
+    surface = _Surface(scene.objects[body], graph)
+    up = _unit(-np.array(scene.gravity))
+    _, _, close, sides, _ = _hinge_model(parts, (left, right), up)
+    top = (surface.xyz @ up).max()
+    normal = _seating_normal(surface, close, up, top)
+    if _seating_normal(surface, -close, up, top) @ normal > -0.999:
+        raise ValueError("Missing opposing planar faces")
+    width = scale * np.ptp(surface.xyz @ normal)
+    offsets = {n: 0.0 for n in group}
+    gaps = []
+    for name, link, sign in zip((left, right), sides, (-1, 1), strict=True):
+        pad = parts[name]
+        direction = sign * normal
+        if pad.size < surface.size or _seating_normal(pad, -direction, up, top) @ direction > -0.9999:
+            raise ValueError("Expected parallel long contact links")
+        gap = scale * ((pad.xyz @ direction).min() - (surface.xyz @ direction).max())
+        if not 0.1 <= gap - spec["preload"] <= 0.3:
+            raise ValueError("Outside combined contact margins")
+        for member in link:
+            offsets[member] = -sign * spec["preload"]
+        gaps.append(float(gap))
+    basis = np.asarray(scene.objects[body].matrix_world.to_3x3())
+    src = np.linalg.inv(basis)
+    values = {}
+    norm = 0.0
+    # Engage the installation offsets before contact. Ease both effects out on release.
+    fade = max(2, round(0.15 * fps))
+    for f in range(max(scene.frame_start, lo - fade + 1), min(scene.frame_end, hi + fade - 1) + 1):
+        scene.frame_set(f)
+        rot = np.asarray(scene.objects[body].matrix_world.to_3x3()) @ src
+        if not np.allclose(rot.T @ rot, np.eye(3), atol=0.0003) or np.linalg.det(rot) < 0:
+            raise ValueError("Feedback requires rigid payload")
+        axis = rot @ normal
+        delta = np.asarray(span["errors_mm"][min(hi, max(f, lo)) - lo])
+        tangent = spec["gain"] * (delta - axis * (axis @ delta))
+        length = np.linalg.norm(tangent)
+        tangent *= min(1.0, min(0.05 * width, 3.0) / max(length, 1e-10))
+        norm = max(norm, float(np.linalg.norm(tangent)))
+        x = 1 - max(0, lo - f, f - hi) / fade
+        ease = x * x * (3 - 2 * x)
+        values[f] = {n: (tangent + axis * offsets[n]) * ease / scale for n in group}
+    return values, dict(
+        start=lo, end=hi, initial_gaps_mm=gaps, peak_tangent_mm=norm, preload_mm=spec["preload"], gain=spec["gain"]
+    )
+
+
+def _apply_feedback(scene, spec):
+    deltas = {}
+    records = {}
+    for i, span in enumerate(spec["feedback"]):
+        try:
+            frames, meta = _feedback_offsets(scene, spec, span)
+        except ValueError as exc:
+            records[str(i)] = dict(changed=False, reason=str(exc), grasp=span["grasp"])
+            continue
+        if meta["peak_tangent_mm"] < 1e-6 and not spec["preload"]:
+            records[str(i)] = dict(changed=False, reason="No tangential correction", grasp=span["grasp"])
+            continue
+        for f, row in frames.items():
+            for name, v in row.items():
+                if f in deltas.setdefault(name, {}):
+                    raise ValueError("Overlapping actuator feedback windows")
+                deltas[name][f] = v
+        records[str(i)] = dict(changed=True, grasp=span["grasp"], **meta)
+    _key_pad_offsets(scene, deltas)
+    scene.frame_set(scene.frame_start)
+    return records
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
     graph = bpy.context.evaluated_depsgraph_get()
     data = json.loads(request.read_text())
-    if "articulated" in data:
+    if "feedback" in data:
+        records = _apply_feedback(scene, data)
+    elif "articulated" in data:
         records = _joint_repair(scene, data)
     elif "connect" in data:
         records = _return_tracks(scene, data)

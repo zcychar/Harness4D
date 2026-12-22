@@ -1123,6 +1123,67 @@ def validate_pickup(
     return result
 
 
+def _contact_feedback(trace, contract, digest):
+    """Convert a verified support-to-transfer replay to regularized native-frame residuals."""
+    if trace.get("blend_sha256") != digest:
+        raise ValueError("Stale pickup feedback")
+    cfg = trace.get("settings", {})
+    if not trace.get("context") or not cfg.get("context") or not cfg.get("trace"):
+        raise ValueError("Feedback needs a full-environment trace")
+    if any(cfg.get("contract", {}).get(k) != contract.get(k) for k in ("groups", "grasps", "windows")):
+        raise ValueError("Pickup roles or times changed")
+    rate = cfg["rate"]
+    spans = []
+    seen = set()
+    for row in trace["records"]:
+        if row.get("status") != "evaluated" or not row.get("started_open"):
+            continue
+        if not row.get("contact_volume", {}).get("complete") or not row.get("on_time"):
+            continue
+        i = row["grasp"]
+        if i < 0 or i >= len(contract["grasps"]) or row["roles"][:3] != list(contract["grasps"][i]):
+            raise ValueError("Inconsistent grasp in pickup record")
+        w = np.asarray(contract["windows"][i])
+        intervals = np.split(w, np.flatnonzero(np.diff(w) != 1) + 1)
+        start, end, j = row["start"], row["end"], row["interval"]
+        if j < 0 or j >= len(intervals) or not np.array_equal(intervals[j], np.arange(start, end + 1)):
+            raise ValueError("Inconsistent pickup span")
+        if (i, j) in seen:
+            raise ValueError("Repeated pickup record")
+        seen.add((i, j))
+        n = end - start + 1
+        if n < 4 or n > 2048 or start <= row["begin"]:
+            continue
+        first = row["first"]
+        ratio, remainder = divmod(first, start - row["begin"])
+        target = np.asarray(row["reference_mm"], dtype=float)
+        actual = 100 * np.asarray([p[0]["xyz"] for p in row["poses"]], dtype=float)
+        if (
+            ratio < 1
+            or remainder
+            or row["rate"] != rate
+            or actual.shape != (first + ratio * (n - 1) + 1, 3)
+            or target.shape != actual.shape
+            or not np.isfinite(actual).all()
+            or not np.isfinite(target).all()
+        ):
+            raise ValueError("Invalid replay sampling or coordinates")
+        # Fit the residual on the native clock, preserving the pre-contact pose.
+        # Average within half a knot on both sides to suppress contact chatter.
+        weights = 1 - np.abs(np.arange(-ratio + 1, ratio)) / ratio
+        error = target - actual
+        if np.max(np.linalg.norm(error[first:], axis=1)) > 8.0 or row["max_angle_deg"] > 12.0:
+            continue  # Gross misses require a new grasp, not a small feedback correction.
+        padded = np.pad(error[first:], ((ratio - 1, ratio - 1), (0, 0)), mode="edge")
+        y = np.array([np.convolve(v, weights / weights.sum(), mode="valid")[::ratio] for v in padded.T]).T
+        delta = np.diff(np.eye(n), n=2, axis=0)
+        lhs = np.eye(n) + 3.0 * delta.T @ delta
+        y[0] = 0
+        y[1:] = np.linalg.solve(lhs[1:, 1:], y[1:])
+        spans.append(dict(grasp=i, start=start, end=end, errors_mm=y.tolist(), fps=rate / ratio))
+    return spans
+
+
 def prepare_contact_geometry(
     blend_path: str | Path,
     out_dir: str | Path,
@@ -1145,6 +1206,9 @@ def prepare_contact_geometry(
     transfer_plateau: float = 0.0,
     limit_overshoot: bool = False,
     floor_z: float | None = None,
+    feedback_from: dict[str, Any] | None = None,
+    slip_gain: float = 0.0,
+    preload_mm: float = 0.0,
 ) -> dict[str, Any]:
     """Prepare an isolated candidate for seam repair or support-aware rigid placement.
 
@@ -1171,6 +1235,11 @@ def prepare_contact_geometry(
     segments with crossing-free endpoints. Always recheck native subframes.
     transfer_plateau is the fraction of each return spent at full clearance.
 
+    An independent feedback proposal accepts a traced, environment-checked
+    validate_pickup result for this exact file. slip_gain follows a fraction
+    of tangential residuals. preload_mm is the inward installation adjustment
+    of each opposing link. Neither proposal changes the load or its path.
+
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
     """
@@ -1187,6 +1256,19 @@ def prepare_contact_geometry(
     root.mkdir(exist_ok=True, parents=True)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     settings: dict[str, Any] = {"groups": contract["groups"]}
+    if not 0 <= slip_gain <= 1 or not 0 <= preload_mm <= 0.1:
+        raise ValueError("Unsafe feedback gain or preload")
+    if (feedback_from is not None) != bool(slip_gain or preload_mm):
+        raise ValueError("Use an explicit correction and its pickup trace together")
+    if feedback_from is not None:
+        if any(x is not None for x in (layout_from, joint_from, approach_from)):
+            raise ValueError("Separate contact feedback from other operations")
+        settings.update(
+            feedback=_contact_feedback(feedback_from, contract, sha),
+            grasps=contract["grasps"],
+            gain=slip_gain,
+            preload=preload_mm,
+        )
     if bool(joint_stops or joint_seating or bearing_clearance) != (joint_from is not None):
         raise ValueError("Joint repair requires its own observations and operation")
     if joint_from is not None:
@@ -1283,7 +1365,9 @@ def prepare_contact_geometry(
         if not any(r["changed"] for r in records.values()):
             shutil.copyfile(path, work / "result.blend")
         result = dict(
-            operation="articulation"
+            operation="feedback"
+            if feedback_from is not None
+            else "articulation"
             if joint_from is not None
             else "return"
             if connect_transfers or limit_overshoot
