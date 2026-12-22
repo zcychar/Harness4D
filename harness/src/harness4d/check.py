@@ -821,6 +821,8 @@ def run_interaction_pass(
         result = json.loads(raw.read_text())
         result["physics_threads"] = 1
         result["grasp_roles"] = contract.get("grasps", [])
+        result["actor_groups"] = contract["groups"]
+        result["custom_clock"] = clock is not None
         if sweep:
             result["swept"] = _swept_audit(scratch, result)
         if propose:
@@ -1763,6 +1765,74 @@ def _confinement_proposal(data):
     return None
 
 
+def _transit_events(audit, contract):
+    """Find short intersections between a held root and an external body, in subframe ticks."""
+    if audit.get("actor_groups") != contract["groups"] or audit.get("grasp_roles") != contract.get("grasps"):
+        raise ValueError("Transit roles differ from replay")
+    if audit.get("topology_changes") or audit.get("custom_clock", True):
+        raise ValueError("Use native, fixed-topology transit evidence")
+    groups = {n: j for j, g in enumerate(contract["groups"]) for n in g}
+    windows = audit.get("windows", [])
+    grasps = contract.get("grasps", [])
+    steps = audit["substeps"]
+    if (
+        type(steps) is not int
+        or steps < 2
+        or not grasps
+        or len(windows) != len(grasps)
+        or windows != contract.get("windows")
+    ):
+        raise ValueError("Invalid grasp timeline")
+    start = audit["start"]
+    samples = audit["samples"]
+    if type(start) is not int or type(samples) is not int or samples < 2 or (samples - 1) % steps:
+        raise ValueError("Malformed transit clock")
+    for tick, pairs in audit["events"]:
+        if (
+            type(tick) is not int
+            or not 0 <= tick < samples
+            or any(len(p) != 2 or not set(p) <= groups.keys() or p[0] == p[1] for p in pairs)
+        ):
+            raise ValueError("Invalid transit event")
+    out = []
+    for (target, a, b), frames in zip(grasps, windows, strict=True):
+        if not {target, a, b} <= groups.keys() or len({target, a, b}) < 3:
+            raise ValueError("Undeclared transit actor")
+        if (
+            any(type(t) is not int or not start <= t <= start + (samples - 1) // steps for t in frames)
+            or sorted(set(frames)) != frames
+        ):
+            raise ValueError("Invalid transit frames")
+        support = {}
+        if (
+            not frames
+            or groups[a] != groups[b]
+            or groups[a] == groups[target]
+            or contract["groups"][groups[target]] != [target]
+        ):
+            continue
+        for tick, pairs in audit["events"]:
+            t = audit["start"] * steps + tick
+            if not (t // steps in frames or (t + steps - 1) // steps in frames):
+                continue
+            for left, right in pairs:
+                if target not in (left, right):
+                    continue
+                obstacle = left if right == target else right
+                if groups[obstacle] in (groups[a], groups[target]):
+                    continue
+                support.setdefault(obstacle, set()).add(t)
+        for obstacle, observed in support.items():
+            ordered = sorted(observed)
+            for seq in np.split(ordered, np.flatnonzero(np.diff(ordered) > 1) + 1):
+                if len(seq) > steps * 8:
+                    continue
+                out.append(
+                    dict(actors=[target, a, b], anchor=frames[0], obstacle=obstacle, ticks=[int(seq[0]), int(seq[-1])])
+                )
+    return out
+
+
 def prepare_contact_geometry(
     blend_path: str | Path,
     out_dir: str | Path,
@@ -1791,6 +1861,8 @@ def prepare_contact_geometry(
     links_from: dict[str, Any] | None = None,
     continuity: float = 0.0,
     enclosure_from: dict[str, Any] | None = None,
+    transit_from: dict[str, Any] | None = None,
+    transit_gap_mm: float | None = None,
 ) -> dict[str, Any]:
     """Prepare an isolated candidate for seam repair or support-aware rigid placement.
 
@@ -1833,6 +1905,14 @@ def prepare_contact_geometry(
     The constraint is sampled. It does not certify contact or recover the hidden
     path from observations. Always audit the resulting file independently.
 
+    With transit_from, a short collision with a separate obstacle can trigger
+    a vertical detour for a rigid tool assembly. Only the parent translation is
+    keyed. Explicitly declare cosmetic children in contract["visual_attachments"].
+    Optionally fit the existing pair of arc pads to a faceted wall, at a measurable
+    transit_gap_mm. Load meshes and the grip schedule remain fixed. Report error
+    against both target paths. This never establishes pickup or sustained contact.
+    Repeat full-scene, tool-only gravity and visible-volume checks before accepting.
+
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
     """
@@ -1849,6 +1929,25 @@ def prepare_contact_geometry(
     root.mkdir(exist_ok=True, parents=True)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     settings: dict[str, Any] = {"groups": contract["groups"]}
+    if transit_gap_mm is not None and (transit_from is None or not 0.1 <= transit_gap_mm <= 0.30):
+        raise ValueError("Use a bounded pad gap with audited transit evidence")
+    if transit_from is not None:
+        if any(
+            x is not None for x in (enclosure_from, links_from, layout_from, joint_from, approach_from, feedback_from)
+        ):
+            raise ValueError("Evaluate transit proposals independently")
+        if transit_from.get("blend_sha256") != sha:
+            raise ValueError("Stale transit observations")
+        attachments = contract.get("visual_attachments", [])
+        if not isinstance(attachments, list) or any(not isinstance(n, str) or not n or n in names for n in attachments):
+            raise ValueError("Visual attachments must be separate from collision actors")
+        settings.update(
+            transit=_transit_events(transit_from, contract),
+            substeps=transit_from["substeps"],
+            guard_mm=1.0,
+            attachments=attachments,
+            seat_gap=transit_gap_mm,
+        )
     if enclosure_from is not None:
         if any(x is not None for x in (links_from, layout_from, joint_from, approach_from, feedback_from)):
             raise ValueError("Evaluate enclosure proposals independently")
@@ -2000,7 +2099,9 @@ def prepare_contact_geometry(
         if not any(r["changed"] for r in records.values()):
             shutil.copyfile(path, work / "result.blend")
         result = dict(
-            operation="confinement"
+            operation="transit"
+            if transit_from is not None
+            else "confinement"
             if enclosure_from is not None
             else "links"
             if links_from is not None

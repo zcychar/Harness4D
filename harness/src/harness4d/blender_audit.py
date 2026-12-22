@@ -4143,16 +4143,23 @@ def _capture_confinement(scene, graph, work, pairs):
     return files
 
 
-def _apply_confinement(scene, corrections):
+def _apply_confinement(scene, corrections, *, with_tools=False):
     records = {}
     scale = 1000 * scene.unit_settings.scale_length
+    dimensions = 3 if with_tools else 2
     for name, change in corrections.items():
         obj = scene.objects[name]
-        if obj.parent or obj.constraints or obj.rigid_body or obj.children or not obj.animation_data:
+        if (
+            obj.parent
+            or obj.constraints
+            or obj.rigid_body
+            or (obj.children and not with_tools)
+            or not obj.animation_data
+        ):
             raise ValueError("Not an isolated translated body")
         values = np.asarray(change["delta"]) / scale
         slopes = np.asarray(change["slope"]) / scale
-        if values.shape != (scene.frame_end - scene.frame_start + 1, 2) or slopes.shape != values.shape:
+        if values.shape != (scene.frame_end - scene.frame_start + 1, dimensions) or slopes.shape != values.shape:
             raise ValueError("Unexpected motion length")
         for i, point in enumerate(values):
             for axis, v in enumerate(point):
@@ -4166,7 +4173,7 @@ def _apply_confinement(scene, corrections):
             for curve in bag.fcurves
             if curve.data_path == "delta_location"
         ]
-        if len(curves) != 2:
+        if len(curves) != dimensions:
             raise ValueError("Unexpected location channels")
         for cu in curves:
             axis = cu.array_index
@@ -4182,6 +4189,338 @@ def _apply_confinement(scene, corrections):
     return records
 
 
+def _passage_offset(up_gap, lateral_gap, lo, hi, rate):
+    """Seek one C1 detour that clears vertically before a sideways separation."""
+    n = len(up_gap)
+    t = np.arange(n)
+    center = (lo + hi) // 2
+    above = np.flatnonzero((t < lo) & (up_gap <= 0))
+    outside = np.flatnonzero((t > hi) & (lateral_gap.min(1) <= 0))
+    if not len(above) or not len(outside):
+        return None
+    start = max(0, center - int(0.42 * rate))
+    stop = min(n - 1, hi + int(0.32 * rate))
+    if min(lo - start, stop - hi) < 4:
+        return None
+    best = None
+    for pivot in range(max(start + 1, lo - int(0.09 * rate)), min(stop, hi + int(0.14 * rate))):
+        weight = np.maximum(0.0, 1.0 - ((t - pivot) / np.where(t < pivot, pivot - start, stop - pivot)) ** 2) ** 3
+        scale = np.maximum(weight, 1e-9)
+        before = slice(above[-1], pivot + 1)
+        after = slice(pivot, stop + 1)
+        lift = float(np.max(up_gap[before] / scale[before], initial=0.0))
+        advance = np.maximum(0.0, (lateral_gap[after] / scale[after, None]).max(0))
+        if advance.min() > 0:
+            continue
+        peak = np.array([0.0, 0.0, lift])
+        length = float(np.linalg.norm(peak))
+        if best is None or length < best[0]:
+            best = (length, dict(start=start, stop=stop, pivot=pivot, offset=peak.tolist()))
+    return best[1] if best is not None else None
+
+
+def _detour_profile(frames, start, pivot, stop, offset):
+    t = np.asarray(frames, float) - pivot
+    scale = np.where(t < 0, pivot - start, stop - pivot)
+    factor = np.maximum(0.0, 1.0 - (t / scale) ** 2)
+    return factor[:, None] ** 3 * offset, (-6 * t * factor**2 / scale**2)[:, None] * offset
+
+
+def _transit_edit(scene, graph, root, other, span, div, guard):
+    """Read a full frame neighbourhood, leaving a free endpoint on either side."""
+    units = 1000 * scene.unit_settings.scale_length
+    fps = scene.render.fps / scene.render.fps_base
+    rate = fps * div
+    first = max(div * scene.frame_start, int(span[0] - rate * 0.55))
+    last = min(div * scene.frame_end, int(span[-1] + rate * 0.55))
+    center = int((span[0] + span[-1]) // 2)
+
+    def step(t):
+        scene.frame_set(t // div, subframe=t % div / div)
+
+    step(center)
+    main = _Surface(root, graph)
+    actor = main.center - _Surface(other, graph).center
+    if np.linalg.norm(actor[:2]) * units < 0.01:
+        return
+    extent = np.linalg.norm(main.hi - main.lo) * units
+    angles = np.arctan2(actor[1], actor[0]) + np.deg2rad(np.arange(-35.0, 35.01, 2.5))
+    axes = np.column_stack([np.cos(angles), np.sin(angles)])
+    vertical = []
+    side = []
+    low = []
+    for tick in range(first, last + 1):
+        step(tick)
+        a = _Surface(root, graph).xyz.astype(float) * units
+        b = _Surface(other, graph).xyz.astype(float) * units
+        low.append(float(a[:, 2].min()))
+        vertical.append(b[:, 2].max() - low[-1] + guard)
+        side.append((b[:, :2] @ axes.T).max(0) - (a[:, :2] @ axes.T).min(0) + guard)
+    # Traversing with reversed time is equivalent for an outgoing lift.
+    lo, hi = int(span[0] - first), int(span[-1] - first)
+    flip = vertical[max(lo - 1, 0)] > vertical[min(hi + 1, len(side) - 1)]
+    direction = -1 if flip else 1
+    if flip:
+        lo, hi = len(side) - hi - 1, len(side) - lo - 1
+    height = np.asarray(low)[::direction]
+    if height[: lo + 1].max() - height[hi:].min() < 10:
+        return
+    plan = _passage_offset(np.asarray(vertical)[::direction], np.asarray(side)[::direction], lo, hi, rate)
+    if plan is None or np.linalg.norm(plan["offset"]) > extent * 0.25:
+        return
+    for key in ("start", "pivot", "stop"):
+        plan[key] = float((last - plan[key] if flip else first + plan[key]) / div)
+    if flip:
+        plan["start"], plan["stop"] = plan["stop"], plan["start"]
+    return plan
+
+
+def _transit_changes(scene, graph, data):
+    declared = set(sum(data["groups"], []))
+    trials = {}
+    active = {}
+    div = data["substeps"]
+    for event in data["transit"]:
+        if event["ticks"][0] < div * scene.frame_start or event["ticks"][1] > div * scene.frame_end:
+            raise ValueError("Transit outside scene")
+        name, tool_a, tool_b = event["actors"]
+        load = scene.objects[name]
+        obstacle = scene.objects[event["obstacle"]]
+        members = {child.name for child in load.children_recursive}
+        if not {tool_a, tool_b} <= members or obstacle.name in members:
+            continue
+        allowed = next(g for g in data["groups"] if tool_a in g)
+        if members & declared != set(allowed) or not members - declared <= set(data["attachments"]):
+            continue
+        if any(
+            o.type not in {"MESH", "EMPTY"}
+            or o.constraints
+            or o.animation_data
+            or o.rigid_body
+            or o.parent_type != "OBJECT"
+            for o in load.children_recursive
+        ):
+            continue
+        if (
+            load.parent
+            or load.rigid_body
+            or load.constraints
+            or not load.animation_data
+            or load.delta_location.length > 1e-8
+        ):
+            continue
+        if load.animation_data.drivers or load.animation_data.nla_tracks:
+            continue
+        action = load.animation_data.action
+        if not action or action.users > 1:
+            continue
+        if any(
+            cu.data_path == "delta_location"
+            for layer in action.layers
+            for strip in layer.strips
+            for bag in strip.channelbags
+            for cu in bag.fcurves
+        ):
+            continue
+        plan = _transit_edit(scene, graph, load, obstacle, event["ticks"], div, data["guard_mm"])
+        if not plan or np.linalg.norm(plan["offset"]) < 1e-6:
+            continue
+        old = trials.setdefault(name, [])
+        if any(min(plan["stop"], q["stop"]) > max(plan["start"], q["start"]) for q in old):
+            active[name] = False
+        old.append(dict(obstacle=obstacle.name, **plan))
+    times = np.arange(scene.frame_start, scene.frame_end + 1)
+    updates = {}
+    for name, plans in trials.items():
+        if not active.get(name, True):
+            continue
+        values = np.zeros((len(times), 3))
+        slopes = np.zeros_like(values)
+        for config in plans:
+            dv, ds = _detour_profile(times, config["start"], config["pivot"], config["stop"], config["offset"])
+            values += dv
+            slopes += ds
+        updates[name] = dict(
+            info=dict(
+                plans=plans, attachments=sorted({c.name for c in scene.objects[name].children_recursive} - declared)
+            ),
+            delta=values,
+            slope=slopes,
+        )
+    return updates
+
+
+# Contacts at a matched cross-section. All distances in millimetres.
+def _tread_profile(body, pads, scale):
+    X = np.asarray(body.xyz, float) * scale
+    a, b = (np.asarray(p.xyz, float) * scale for p in pads)
+    origin = X.mean(0)
+    v = X - origin
+    sight = (a.mean(0) + b.mean(0)) * 0.5 - origin
+    _, vec = np.linalg.eigh(v.T @ v)
+    z = vec[:, int(np.argmax(abs(sight @ vec)))]
+    if z @ sight < 0:
+        z = -z
+    alt = v @ z
+    r = np.linalg.norm(v - alt[:, None] * z, axis=1)
+    ids = np.nonzero(abs(alt - alt.max()) < 0.002)[0]
+    if len(ids) < 32:
+        return
+    R = np.unique(np.round(r[ids], 3))
+    if len(R) != 2 or min(R) < 10 or R[1] > R[0] * 1.3:
+        return
+    mid = sight - (sight @ z) * z
+    if abs(np.linalg.norm(mid) - R.mean()) > R[0] * 0.14:
+        return
+    u = _unit(mid)
+    w = np.cross(z, u)
+    basis = np.array([u, w, z]).T
+    U = (X - origin) @ basis
+    order = []
+    profiles = []
+    for p in (a, b):
+        y = (p - origin) @ basis
+        side = int(y[:, 0].mean() > R.mean())
+        if (
+            len(y) % 4
+            or not 7.95 < np.min(np.ptp(y[:, 0].reshape(-1, 4), axis=1)) < 8.7
+            or np.ptp(y[:, 0]) > 16
+            or np.ptp(y[:, 1]) >= 0.75 * R[0]
+            or not y[:, 2].min() < alt.max() < y[:, 2].max()
+        ):
+            return
+        if np.max(abs(y[:, 1])) > 0.42 * R[0] or abs(y[:, 1].mean()) > 0.015:
+            return
+        order.append(side)
+        ring = U[ids[abs(r[ids] - R[side]) < 0.002], :2]
+        if len(ring) < 16:
+            return
+        angle = np.arctan2(ring[:, 1], ring[:, 0])
+        ring = ring[np.argsort(angle)]
+        diff = np.roll(ring, -1, axis=0) - ring
+        norm = diff[:, [1, 0]] * [1, -1]
+        norm /= np.linalg.norm(norm, axis=1)[:, None]
+        at = (norm * ring).sum(1)
+        if not (min(at) > 0.96 * R[side]):
+            return
+        valid = norm[:, 0] > 0.7
+        profiles.append((y, norm[valid], at[valid]))
+    if sum(order) != 1:
+        return
+    return origin, basis, order, profiles
+
+
+def _parallel_pad(points, norm, at, gap, side):
+    """Keep width, height, thickness at centre. Add facets parallel to those visible on the wall."""
+    lo, hi = points[:, 1].min(), points[:, 1].max()
+    bottom, top = points[:, 2].min(), points[:, 2].max()
+    gap_sign = 1 if side else -1
+    m = -norm[:, 1] / norm[:, 0]
+    c = (at + gap * gap_sign) / norm[:, 0]
+    knots = [lo, hi]
+    for i in range(len(m) - 1):
+        if abs(m[i] - m[i + 1]) < 1e-7:
+            continue
+        q = (c[i + 1] - c[i]) / (m[i] - m[i + 1])
+        if lo + 0.02 < q < hi - 0.02 and abs((m * q + c).min() - m[i] * q - c[i]) < 0.001:
+            knots.append(q)
+    knots = np.unique(np.round(knots, 6))
+    if len(knots) < 3:
+        raise ValueError("No reliable support polygon")
+    x = np.min(knots[:, None] * m + c, axis=1)
+    outer = x + gap_sign * 8.0
+    if side:
+        inner = x
+    else:
+        inner, outer = outer, x
+    V = []
+    F = []
+
+    def quad(i, j, k, h):
+        F.extend([(i, j, k), (k, h, i)])
+
+    for i, (q, a, b) in enumerate(zip(knots, inner, outer, strict=True)):
+        p = i * 4
+        V.extend([(a, q, bottom), (b, q, bottom), (b, q, top), (a, q, top)])
+        if i == 0:
+            quad(0, 1, 2, 3)
+        if i + 1 == len(knots):
+            quad(p + 3, p + 2, p + 1, p)
+        if i:
+            for j in range(4):
+                nxt = (j + 1) % 4
+                quad(p - 4 + j, p + j, p + nxt, p - 4 + nxt)
+    return np.array(V), F
+
+
+def _actual_gap(body, pad):
+    g = _clearance(body, pad)[0]
+    return _interior_edge_distance(body, pad, g) if g > 0 else g
+
+
+def _seat_transit_surfaces(scene, graph, roles, group, f, gap):
+    scene.frame_set(f)
+    if len(group) != 5:
+        return
+    body = scene.objects[roles[0]]
+    handles = [scene.objects[n] for n in group]
+    if any(o.parent != body or o.constraints or o.animation_data for o in handles):
+        return
+    pads = [scene.objects[s] for s in roles[1:]]
+    if any(o.data.users != 1 or o.data.shape_keys or o.modifiers or len(o.data.materials) > 1 for o in pads):
+        return
+    scale = scene.unit_settings.scale_length * 1000
+    U = _Surface(body, graph)
+    links = [_Surface(o, graph) for o in pads]
+    rim = _tread_profile(U, links, scale)
+    if rim is None:
+        return
+    origin, basis, order, profiles = rim
+    plan = []
+    log = []
+    for o, p, j, (pts, n, c) in zip(pads, links, order, profiles, strict=True):
+        original = _actual_gap(U, p) * scale
+        if not 0.05 < original < 0.32:
+            return
+        co, F = _parallel_pad(pts, n, c, gap, j)
+        v = (co @ basis.T + origin) / scale
+        after = _Surface.fragment(v, slice(None), F)
+        new = _actual_gap(U, after) * scale
+        if abs(new - gap) > 0.002:
+            return
+        if not any(after.intersects(_Surface(h, graph)) for h in handles if h not in pads):
+            return
+        co = _apply_pose(np.linalg.inv(np.array(o.matrix_world)), v)
+        if o.data.animation_data or o.data.uv_layers:
+            return
+        plan.append((o, co, F))
+        log.append(dict(name=o.name, before=float(original), after=float(new), size=len(co)))
+    for o, x, f in plan:
+        geom = bpy.data.meshes.new(o.data.name + " seat")
+        geom.from_pydata(x.tolist(), [], f)
+        for mat in o.data.materials:
+            geom.materials.append(mat)
+        geom.update()
+        o.data = geom
+    bpy.context.view_layer.update()
+    return log
+
+
+def _plan_transit(scene, graph, data):
+    """An edit to the authored timeline. A separate gravity test must drive the tool only."""
+    corrections = _transit_changes(scene, graph, data)
+    records = _apply_confinement(scene, corrections, with_tools=True)
+    if data["seat_gap"] is not None:
+        for name, entry in records.items():
+            ev = next(e for e in data["transit"] if e["actors"][0] == name)
+            roles = ev["actors"]
+            group = next(g for g in data["groups"] if roles[1] in g)
+            log = _seat_transit_surfaces(scene, graph, roles, group, ev["anchor"], data["seat_gap"])
+            entry["pad_adjustments"] = log or []
+    scene.frame_set(scene.frame_start)
+    return records
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
@@ -4191,7 +4530,9 @@ def _prepare_geometry(request):
         records = _capture_confinement(scene, graph, request.parent, data["observed_enclosures"])
         (request.parent / "enclosures.json").write_text(json.dumps(records))
         return
-    if "confined_motion" in data:
+    if "transit" in data:
+        records = _plan_transit(scene, graph, data)
+    elif "confined_motion" in data:
         records = _apply_confinement(scene, data["confined_motion"])
     elif "link_evidence" in data:
         records = _linked_geometry(scene, data)

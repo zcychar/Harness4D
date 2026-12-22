@@ -905,3 +905,81 @@ def test_confinement_curve_does_not_move_endpoints_or_bridge_missing_coverage():
     assert np.allclose(np.asarray(out["slope"])[[0, -1]], 0)
     assert _confinement_curve(rel, limit, ~inside, 4) is None
     assert _confinement_curve(rel * 2, limit, inside, 4) is None
+
+
+def test_transit_requires_consistent_native_evidence(tmp_path):
+    from harness4d.check import _transit_events, prepare_contact_geometry
+
+    groups = [["u"], ["a", "b"], ["v"]]
+    spec = dict(groups=groups, grasps=[["u", "a", "b"]], windows=[list(range(6, 17))])
+    data = dict(
+        grasp_roles=spec["grasps"],
+        actor_groups=groups,
+        custom_clock=False,
+        windows=spec["windows"],
+        start=3,
+        substeps=4,
+        samples=101,
+        events=[[3, [["u", "v"]]], [13, [["u", "v"], ["u", "a"]]], [14, [["v", "u"]]]],
+    )
+    assert _transit_events(data, spec) == [dict(actors=["u", "a", "b"], anchor=6, obstacle="v", ticks=[25, 26])]
+    assert not _transit_events(dict(data, events=[[i, [["u", "v"]]] for i in range(12, 46)]), spec)
+    different = dict(spec, grasps=spec["grasps"] + [["v", "a", "b"]], windows=spec["windows"] * 2)
+    multiple = dict(data, grasp_roles=different["grasps"], windows=different["windows"])
+    assert [q["actors"][0] for q in _transit_events(multiple, different)] == ["u", "v"]
+    for conflict in [
+        dict(actor_groups=groups[::-1]),
+        dict(custom_clock=True),
+        dict(topology_changes=[1]),
+        dict(windows=[]),
+        dict(substeps=0),
+        dict(start=1.5),
+        dict(events=[[101, [["u", "v"]]]]),
+        dict(events=[[10, [["u", "unknown"]]]]),
+    ]:
+        with pytest.raises(ValueError):
+            _transit_events({**data, **conflict}, spec)
+    p = tmp_path / "in.blend"
+    p.write_bytes(b"parent")
+    with pytest.raises(ValueError, match="Stale transit"):
+        prepare_contact_geometry(p, tmp_path / "out", spec, transit_from=data)
+    with pytest.raises(ValueError, match="independently"):
+        prepare_contact_geometry(p, tmp_path / "out", spec, transit_from=data, links_from=data)
+    with pytest.raises(ValueError, match="pad gap"):
+        prepare_contact_geometry(p, tmp_path / "out", spec, transit_gap_mm=0.2)
+    assert p.read_bytes() == b"parent"
+
+
+def test_assembly_detour_and_parallel_pad_geometry():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    p = Path(check.__file__).with_name("blender_audit.py")
+    t = ast.parse(p.read_text())
+    t.body = [
+        r
+        for r in t.body
+        if isinstance(r, ast.FunctionDef) and r.name in {"_passage_offset", "_detour_profile", "_parallel_pad"}
+    ]
+    api = dict(np=np)
+    exec(compile(t, str(p), "exec"), api)
+    x = np.arange(101)
+    z = (x - 45) * 0.3
+    out = (55 - x)[:, None]
+    q = api["_passage_offset"](z, out, 46, 54, 100)
+    v, s = api["_detour_profile"](x, **q)
+    assert not np.any(v[:, :2]) and np.allclose(v[[0, -1]], 0) and np.allclose(s[[0, -1]], 0)
+    assert np.all((v[:, 2] + 1e-8 >= z) | (out[:, 0] <= 0))
+    assert api["_passage_offset"](z, np.ones_like(out), 46, 54, 100) is None
+    angle = np.arange(-4, 5) * 0.11
+    norm = np.array([np.cos(angle), np.sin(angle)]).T
+    a = np.full(len(angle), 30.0)
+    for side in [0, 1]:
+        V, F = api["_parallel_pad"](np.array([[30.0, -6.0, 1.0], [38.0, 6.0, 10.0]]), norm, a, 0.2, side)
+        assert np.isfinite(V).all() and np.linalg.det(V[F]).sum() > 0
+        support = V[1 - side :: 4, :2] @ norm.T
+        assert np.allclose(support.max(1), 30.0 + (0.2 if side else -0.2))
+        E = np.asarray(F)[:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2)
+        assert sorted(map(tuple, E)) == sorted(map(tuple, E[:, ::-1]))
