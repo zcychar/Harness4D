@@ -4,6 +4,38 @@ import pytest
 from harness4d.check import align_source_motion, run_interaction_pass, summarize_interactions
 
 
+def test_contact_evidence_is_counted_once_per_instant_and_clock():
+    from harness4d.check import format_check4d_report_md, group_coverage
+
+    groups = {"P": ["u", "v", "w"], "Q": ["x"]}
+    replay = dict(
+        samples=9,
+        start=17,
+        substeps=2,
+        actor_groups=[["u"], ["v"], ["x"], ["z"]],
+        events=[
+            [0, [["u", "v"]]],
+            [1, [["v", "u"], ["u", "x"]]],
+            [2, [["v", "x"]]],
+            [4, [["u", "z"]]],
+            [6, [["u", "v"], ["u", "x"]]],
+        ],
+    )
+    c = group_coverage(groups, replay, [17, 19, 20, 21], source="caller")
+    assert c["matched"] == dict(evaluated=4, crossings=3, across_groups=1, same_group_only=1, unmatched_only=1)
+    assert c["native"]["crossings"] == 4 and c["sampled"]["crossings"] == 5
+    assert c["unassigned"] == ["w"] and c["additional"] == ["z"]
+    assert c["same_group_pairs"] == [["u", "v"]]
+    msg = format_check4d_report_md(dict(group_coverage=c), "a" * 64)
+    assert "Same 4 frames" in msg and "1 within groups" in msg
+    for bad in ([18, 18], [16], [22]):
+        with pytest.raises(ValueError, match="frame grids"):
+            group_coverage(groups, replay, bad, source="caller")
+    changed = group_coverage(groups, dict(replay, custom_clock=True), [17], source="caller")
+    assert "matched" not in changed and "reason" in changed
+    assert group_coverage(groups, None, [], source="hierarchy")["replay_groups"] == 0
+
+
 def test_explicit_plane_counts_unique_ticks_and_preserves_units():
     import ast
     from pathlib import Path

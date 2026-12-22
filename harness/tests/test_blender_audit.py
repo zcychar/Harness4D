@@ -105,6 +105,9 @@ def test_minimal_check_samples_end_to_end(tmp_path: Path) -> None:
 
     clean = run_check4d(blends_dir / "clean.blend", tmp_path / "out_clean", no_render=True)
     assert clean["status"] == "clean"
+    assert len(clean["sampled_frames"]) == clean["num_frames"]
+    assert clean["group_coverage"]["matched"]["evaluated"] == clean["num_frames"]
+    assert clean["group_coverage"]["matched"]["crossings"] == 0
 
     pen = run_check4d(blends_dir / "penetrating.blend", tmp_path / "out_pen", no_render=True)
     assert any(e["kind"] == "SURFACE_PENETRATION" for e in pen["exceptions"])

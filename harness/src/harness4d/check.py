@@ -320,6 +320,63 @@ def compose_review_4d_sheet(
     return out_jpg
 
 
+def group_coverage(groups, replay, sampled_frames, *, source):
+    """Filter *the same* surface events by grouping and clock. Do not infer solid volume."""
+    owners = {name: group for group, members in groups.items() for name in members}
+    result = dict(source=source, hierarchy_groups=len(groups))
+    if replay is None:
+        return dict(result, replay_groups=0, reason="No independent assembly replay")
+    names = {a for g in replay["actor_groups"] for a in g}
+    result.update(
+        replay_groups=len(replay["actor_groups"]),
+        unassigned=sorted(owners.keys() - names),
+        additional=sorted(names - owners.keys()),
+    )
+    div = replay["substeps"]
+    if replay.get("custom_clock"):
+        return dict(result, reason="Re-timed replay cannot be compared at the original frame indices")
+    count = replay["samples"]
+    rows = {}
+    hidden = set()
+    for tick, pairs in replay["events"]:
+        if not pairs:
+            continue
+        if not 0 <= tick < count:
+            raise ValueError("Interaction outside the sampled clock")
+        cross, same = rows.get(tick, (False, False))
+        for a, b in pairs:
+            if a not in owners or b not in owners:
+                continue
+            if owners[a] != owners[b]:
+                cross = True
+            else:
+                same = True
+                hidden.add(tuple(sorted((a, b))))
+        rows[tick] = cross, same
+
+    def summarize(indices):
+        selected = [r for tick, r in rows.items() if tick in indices]
+        return dict(
+            evaluated=len(indices),
+            crossings=len(selected),
+            across_groups=sum(a for a, _ in selected),
+            same_group_only=sum(not a and b for a, b in selected),
+            unmatched_only=sum(not a and not b for a, b in selected),
+        )
+
+    result.update(
+        same_group_pairs=[list(p) for p in sorted(hidden)],
+        native=summarize(range(0, count, div)),
+        sampled=summarize(range(count)),
+    )
+    if sampled_frames is not None:
+        ticks = {(f - replay["start"]) * div for f in sampled_frames}
+        if len(ticks) != len(sampled_frames) or any(t not in range(0, count, div) for t in ticks):
+            raise ValueError("Inconsistent frame grids")
+        result["matched"] = summarize(ticks)
+    return result
+
+
 def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> str:
     """Format a compact diagnostic Markdown summary for the coding agent."""
     groups = raw_check.get("entity_groups", {})
@@ -329,10 +386,35 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
         f"- **Candidate `.blend` SHA-256**: `{blend_sha256[:16]}` | **Timeline**: `{raw_check.get('frame_range')}` (`{raw_check.get('num_frames')}` frames)",
         f"- **Camera Present**: `{raw_check.get('has_camera')}` | **Opaque RGB World**: `{not bool(raw_check.get('film_transparent'))}` | **Moving Groups**: `{raw_check.get('moving_groups')}`",
         f"- **Entity Groups**: `{ {k: len(v) for k, v in groups.items()} }` (Support: `{raw_check.get('support_objects')}`)",
-        f"- **Physical Violation Frame Rate**: `{raw_check.get('violation_frame_rate', 0.0) * 100.0:.1f}%`",
+        f"- **Legacy violation rate**: `{raw_check.get('violation_frame_rate', 0.0) * 100.0:.1f}%` on the sampled frames. This includes support and depth rules.",
         "",
     ]
 
+    if coverage := raw_check.get("group_coverage"):
+        lines.append(
+            f"- Assembly groups ({coverage['source']}): {coverage['replay_groups']}. "
+            f"Original hierarchy groups: {coverage['hierarchy_groups']}."
+        )
+        if coverage.get("reason"):
+            lines.append(f"- {coverage['reason']}. A zero rate alone cannot establish clearance.")
+        if coverage.get("unassigned"):
+            lines.append(f"- Meshes outside the replay: {coverage['unassigned'][:8]}. Check their roles.")
+        if matched := coverage.get("matched"):
+            lines.append(
+                f"- Same {matched['evaluated']} frames, surface tests only: {matched['crossings']} instants "
+                f"with crossings, {matched['across_groups']} across hierarchy groups, "
+                f"{matched['same_group_only']} within groups only, {matched['unmatched_only']} unmatched. "
+                "Touching can trigger a surface test."
+            )
+            if coverage["same_group_pairs"]:
+                lines.append(
+                    f"- Interacting meshes grouped together: {coverage['same_group_pairs'][:4]}. "
+                    "Check the roles even when their relative pose is constant."
+                )
+        if coverage["source"] == "hierarchy":
+            lines.append(
+                "- Roles inferred from hierarchy. Declare independent assemblies and opposed grips explicitly."
+            )
     info = raw_check.get("interaction")
     if info:
         lines.extend(
@@ -721,14 +803,17 @@ def run_check4d(
         raw_check["visual_warnings"] = warnings[:1]
 
     contract = interaction_contract
+    role_source = "caller" if contract is not None else "hierarchy"
     if contract is None and raw_check.get("interaction_contract") is not None:
         contract = json.loads(raw_check["interaction_contract"])
+        role_source = "scene"
     if contract is None:
         groups = list(raw_check.get("entity_groups", {}).values())
         if len(groups) >= 2:
             contract = {"groups": groups}
     if motion_reference is not None and not (contract and contract.get("grasps")):
         raise ValueError("Frozen motion comparison requires explicit grasp roles")
+    replay = None
     if contract is not None:
         replay = run_interaction_pass(
             b_path,
@@ -786,6 +871,9 @@ def run_check4d(
         ):
             if raw_check.get("status") == "clean":
                 raw_check["status"] = "needs_refinement"
+    raw_check["group_coverage"] = group_coverage(
+        raw_check.get("entity_groups", {}), replay, raw_check.get("sampled_frames"), source=role_source
+    )
     report_md = format_check4d_report_md(raw_check, blend_sha)
     (o_dir / "report.md").write_text(report_md, encoding="utf-8")
     (o_dir / "report.json").write_text(json.dumps(raw_check, indent=2), encoding="utf-8")
@@ -1241,6 +1329,7 @@ def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
     )
     return dict(
         internal_conflict=internal_conflict,
+        grasp_roles=data.get("grasp_roles", []),
         floor_sweep=data.get("floor_sweep"),
         pad_intersections=pads,
         swept=data.get("swept"),

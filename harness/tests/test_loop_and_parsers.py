@@ -54,6 +54,43 @@ def test_prompt_template_toggles_and_generality() -> None:
     assert "```check4d" not in bare_prompt
 
 
+def test_grasp_cannot_disappear_during_scene_repair(tmp_path: Path) -> None:
+    video = tmp_path / "clip.mp4"
+    _make_video(video)
+    sandbox = LocalSandbox(tmp_path / "ws", video_path=video)
+    roles = [["p", "a", "b"], ["q", "d", "c"]]
+    data = [
+        {"grasp_roles": roles, "pickup": {"blocked": True}},
+        {"grasp_roles": roles[:1]},
+        {},
+        {"grasp_roles": [["q", "c", "d"], ["p", "b", "a"]]},
+    ]
+    client = MockClient(
+        [
+            text
+            for i in range(len(data))
+            for text in (f"```bash\nprintf '{i}' > /workspace/output/result.blend\n```", "DONE")
+        ]
+    )
+    cfg = HarnessConfig()
+    cfg = replace(
+        cfg,
+        perception=replace(
+            cfg.perception, prefer_gpu=False, event_sampling=EventSamplingConfig(base_frames=4, extra_frames=2)
+        ),
+        loop=replace(cfg.loop, max_turns=10),
+    )
+    records = [dict(status="clean", report_md="Mock report", interaction=row) for row in data]
+    with patch("harness4d.loop.run_check4d", side_effect=records):
+        meta = run_episode(
+            scene_name="demo", video_path=video, sandbox=sandbox, client=client,
+            work_log_dir=tmp_path / "logs", config=cfg
+        )
+    assert meta["done"] and meta["turns"] == 8 and meta["checks_run"] == 4
+    assert meta["last_check_summary"]["missing_grasps"] == []
+    assert "Restore the missing grasp" in (tmp_path / "logs" / "conversation_slim.json").read_text()
+
+
 def test_episode_enforces_sha256_and_entity_lock_gates(tmp_path: Path) -> None:
     video = tmp_path / "clip.mp4"
     _make_video(video)

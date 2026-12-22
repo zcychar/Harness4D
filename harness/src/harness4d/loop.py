@@ -266,6 +266,8 @@ def run_episode(
     reviewed_blend_sha: str | None = None
     last_lock_passed = True
     last_grip_passed = True
+    reviewed_roles: set[tuple[str, ...]] = set()
+    missing_roles: list[tuple[str, ...]] = []
     last_check_summary: dict[str, Any] | None = None
     done = False
     error_msg: str | None = None
@@ -350,6 +352,7 @@ def run_episode(
                     feedback_parts.append(text_part("[check4d] `/workspace/output/result.blend` does not exist yet."))
                 else:
                     checks_run += 1
+                    reviewed_blend_sha = None
                     try:
                         chk = run_check4d(
                             ws_output_blend,
@@ -360,10 +363,14 @@ def run_episode(
                             config=cfg.verification,
                             foreground_mode=cfg.perception.foreground_mode,
                         )
-                        reviewed_blend_sha = blend_sha_now
                         lock_info = chk.get("entity_lock")
                         last_lock_passed = True if lock_info is None else bool(lock_info.get("passed"))
                         interaction = chk.get("interaction") or {}
+                        roles = {
+                            (body, *sorted((a, b))) for body, a, b in interaction.get("grasp_roles", [])
+                        }
+                        missing_roles = sorted(reviewed_roles - roles)
+                        reviewed_roles.update(roles)
                         probes = interaction.get("probes", [])
                         last_grip_passed = (
                             not interaction.get("unobserved")
@@ -378,14 +385,24 @@ def run_episode(
                             "solid_containment_frame_rate": chk.get("solid_containment_frame_rate"),
                             "entity_lock": lock_info,
                             "interaction": chk.get("interaction"),
+                            "group_coverage": chk.get("group_coverage"),
+                            "missing_grasps": missing_roles,
                             "visual_audit": chk.get("visual_audit"),
                             "num_exceptions": len(chk.get("exceptions", [])),
                             "moving_groups": chk.get("moving_groups", []),
                         }
                         feedback_parts.append(text_part(chk["report_md"]))
+                        if missing_roles:
+                            feedback_parts.append(
+                                text_part(
+                                    f"[gate] Previously declared payload and face roles absent: {missing_roles}. "
+                                    "Restore those mesh names and grasp declarations before the next check."
+                                )
+                            )
                         sheet_p = Path(chk.get("review_sheet_path", ""))
                         if sheet_p.is_file():
                             feedback_parts.append(encode_image_file_part(sheet_p, max_side=max_side))
+                        reviewed_blend_sha = blend_sha_now
                         if wants_done:
                             feedback_parts.append(
                                 text_part(
@@ -406,6 +423,10 @@ def run_episode(
                 feedback_parts.append(text_part("[gate] `/workspace/output/result.blend` has not been created yet."))
             elif has_check and cfg.loop.require_verified_sha_for_done and reviewed_blend_sha != blend_sha_now:
                 feedback_parts.append(text_part("[gate] Run ```check4d and review its report before replying `DONE`."))
+            elif has_check and missing_roles:
+                feedback_parts.append(
+                    text_part(f"[gate] Restore the missing grasp roles {missing_roles} and repeat check4d.")
+                )
             elif has_check and not last_grip_passed:
                 feedback_parts.append(
                     text_part(

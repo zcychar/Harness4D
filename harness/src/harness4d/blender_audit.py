@@ -906,6 +906,7 @@ def run_check() -> None:
         "film_transparent": bool(scene.render.film_transparent),
         "projected": {g: [v.get(t, [None, None]) for t in all_frames] for g, v in projected.items()},
         "frame_range": [f_start, f_end],
+        "sampled_frames": all_frames,
         "num_frames": len(all_frames),
         "has_camera": scene.camera is not None,
         "entity_groups": {g: [o.name for o in objs] for g, objs in groups.items()},
