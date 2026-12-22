@@ -537,6 +537,15 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                         + (f" (scene frames {event['frames']})" if "frames" in event else "")
                         + (", including the target height peak." if side["at_peak"] else ".")
                     )
+                gaps = r.get("clearance_evidence")
+                if gaps and (gaps["separated"] or gaps["overlap"]):
+                    lines.append(
+                        f"  During transport, above-volume-limit samples: {gaps['overlap']}. "
+                        f"Separated without excess overlap: {gaps['separated']}, "
+                        f"including {gaps['near_limit']} within 0.04 mm of the gap threshold. "
+                        f"At target peak: {gaps['peak_state']}. "
+                        "Check collision margins for borderline gaps. Inspect overlap before tightening either side."
+                    )
                 fixed = r.get("material_drift") or {}
                 if fixed.get("status") == "tracked":
                     lines.append(
@@ -1465,6 +1474,7 @@ def _summarize_pickup(report):
             transfer=r.get("verified_transport"),
             pickup=r.get("seated_pickup"),
             material_drift=v.get("material_drift"),
+            clearance_evidence=v.get("clearance_evidence"),
         )
         if s:
             d.update(
@@ -1740,6 +1750,39 @@ def _material_drift(parts, pos, rot, first, near, seed_gap, reach):
     )
 
 
+def _pad_clearances(row, gaps, above, reach, radius):
+    """Disambiguate loss of proximity from excessive overlap without changing the test threshold."""
+    s, peak = row["first"], row["peak"]
+    if not np.isfinite(gaps[:, s:]).all() or peak < s:
+        return None
+    either = np.any(above, axis=0)
+    max_gap = gaps.max(axis=0)
+    apart = ~either & (max_gap > reach)
+    sensitivity = []
+    for tolerance in (0.25, 0.30, reach, reach + 0.04, 0.5, 1.0):
+        good = (~either) & (max_gap <= tolerance)
+        sensitivity.append(dict(gap_mm=tolerance, both=int(good[s:].sum()), at_peak=bool(good[peak])))
+    state = []
+    for i, name in enumerate(row["roles"][1:3]):
+        gap = gaps[i, peak]
+        if above[i, peak]:
+            item = dict(status="excess_overlap")
+        elif gap >= radius:
+            item = dict(status="separated", at_least_mm=radius)
+        else:
+            item = dict(status="near" if gap <= reach else "separated", gap_mm=float(gap))
+        state.append(dict(actor=name, **item))
+    return dict(
+        reach_mm=reach,
+        samples=len(max_gap) - s,
+        separated=int(apart[s:].sum()),
+        near_limit=int(np.sum(apart[s:] & (max_gap[s:] <= reach + 0.04))),
+        overlap=int(either[s:].sum()),
+        peak_state=state,
+        sensitivity=sensitivity,
+    )
+
+
 def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     """Audit the actual payload pose against every other actor, including any support.
 
@@ -1794,7 +1837,19 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     initial_gaps = np.full(2, np.nan)
     # Combined collision skins of two 0.15 mm meshes, plus 0.01 mm numeric tolerance.
     reach = 0.31
+    radius = 2.0
+    gap_samples = np.full(near.shape, radius)
+    pad_above = np.zeros_like(near)
     payload = body(0)
+
+    def diagnostic_gap(obstacle, transform):
+        # This secondary query must never change the stored collision or contact verdict.
+        try:
+            d = payload.min_gap(obstacle.transform(transform), radius)
+        except md.ManifoldError:
+            return np.nan
+        return d if np.isfinite(d) and d > reach else np.nan
+
     if not valid(payload):
         unknown.append(names[0])
     else:
@@ -1819,7 +1874,17 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
                     local = (xyz - pos[step, 0, None, :]) @ rot[step, 0]
                     overlap = np.minimum(obj.max(0), local.max(1)) - np.maximum(obj.min(0), local.min(1))
                     proximity = timing and index <= 2
-                    for t in indices[step][(overlap >= (-reach if proximity else 0.0)).all(axis=1)]:
+                    active = (overlap >= (-reach if proximity else 0.0)).all(axis=1)
+                    if proximity:
+                        # Outside the original broad phase, a nonzero axial gap already
+                        # rules out contact. Query only for diagnostic distance bounds.
+                        wider = (overlap >= -radius).all(axis=1) & ~active & (indices[step] >= first)
+                        for t in indices[step][wider]:
+                            basis = rot[t, 0].T
+                            offset = basis @ (pos[t, index] - pos[t, 0])
+                            mat = np.column_stack([basis @ rot[t, index], offset])
+                            gap_samples[index - 1, t] = diagnostic_gap(obstacle, mat)
+                    for t in indices[step][active]:
                         basis = rot[t, 0].T
                         delta = -pos[t, 0] if fixed else pos[t, index] - pos[t, 0]
                         relative = np.column_stack([basis if fixed else basis @ rot[t, index], basis @ delta])
@@ -1833,12 +1898,17 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
                             valid_pair = False
                             break
                         samples[t] = max(volume, 0.0)
+                        if proximity and volume > limit:
+                            pad_above[index - 1, t] = True
                         if proximity and volume <= limit:
                             distance = payload.min_gap(obstacle.transform(relative), reach + 0.01)
                             if not np.isfinite(distance) or distance < 0:
                                 valid_pair = False
                                 break
                             near[index - 1, t] = distance <= reach
+                            if t >= first and distance >= reach + 0.01:
+                                distance = diagnostic_gap(obstacle, relative)
+                            gap_samples[index - 1, t] = distance
                             if t == first and samples[t] <= 1e-8:
                                 initial_gaps[index - 1] = distance
                     if not valid_pair:
@@ -1867,6 +1937,7 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     return dict(
         method="sampled_visible_volume",
         seating=_seat_timing(row, pos, rot, near) if measured else None,
+        clearance_evidence=_pad_clearances(row, gap_samples, pad_above, reach, radius) if measured else None,
         material_drift=_material_drift(parts, pos, rot, first, near, initial_gaps, reach) if measured else None,
         reach_mm=reach,
         limit_mm3=limit,

@@ -823,6 +823,45 @@ def test_free_body_overlap_threshold_units_and_missing_surfaces():
     assert c["above"] is None and c["peak_mm3"] is None and c["measured_pairs"] == 0
 
 
+def test_measured_gap_diagnosis_separates_penetration_from_proximity_loss():
+    md = pytest.importorskip("manifold3d")
+    from harness4d.check import _pickup_overlap
+
+    shape = md.Manifold.cube((2.0, 2.0, 2.0), True).to_mesh()
+    cube = dict(xyz_mm=shape.vert_properties[:, :3], faces=shape.tri_verts)
+    offsets = [0.2, 0.305, 0.34, 0.76, 4.4, -0.6]
+
+    def check(origin, axis):
+        def pose(x):
+            return dict(xyz=((np.array(origin) + x * np.array(axis)) / 100).tolist(), quat=[1, 0, 0, 0])
+
+        state = dict(
+            first=1,
+            started_open=False,
+            rate=240,
+            roles=["load", "l", "r"],
+            peak=4,
+            reference_mm=np.zeros((len(offsets), 3)),
+            contact_surfaces=[cube] * 3,
+            poses=[[pose(0), pose(-2.2), pose(2 + x)] for x in offsets],
+        )
+        result = _pickup_overlap(state, 1)
+        assert result["above"] == result["jaw_above"] == 1
+        assert result["poses_above"] == [5]
+        assert result["seating"]["carry_both"] == 1
+        report = result["clearance_evidence"]
+        assert report["separated"] == 3 and report["near_limit"] == 1
+        assert report["overlap"] == 1 and report["samples"] == 5
+        assert report["peak_state"][1] == dict(actor="r", status="separated", at_least_mm=2)
+        assert [z["both"] for z in report["sensitivity"]] == [0, 0, 1, 2, 2, 3]
+        assert result["seating"]["interruptions"][1]["missed"] == 4
+        other = _pickup_overlap(dict(state, peak=5), 1)["clearance_evidence"]
+        assert other["peak_state"][1]["status"] == "excess_overlap"
+        return report["sensitivity"]
+
+    assert check([0, 0, 0], [1, 0, 0]) == check([300, -50, 22], [0, -1, 0])
+
+
 def test_visible_audit_rejects_nonfinite_thresholds(tmp_path):
     from harness4d.check import validate_pickup
 
