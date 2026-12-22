@@ -2403,6 +2403,20 @@ def _opening_displacement(names, rows, bounds, eps):
     return pos
 
 
+def _pose_reserve(xyz, displacement, angle):
+    """Conservative change in any surface point for rotations about its vertex centroid."""
+    radius = np.linalg.norm(xyz - xyz.mean(axis=0), axis=1).max()
+    return float(displacement + 2 * radius * np.sin(np.deg2rad(angle) / 2))
+
+
+def _crossing_span(cargo, other, basis, reserve):
+    """Projected bounds in a plane normal to gravity. Does not infer a collision."""
+    a = cargo.xyz @ basis
+    b = other.xyz @ basis
+    sep = np.maximum(a.min(0) - b.max(0), b.min(0) - a.max(0))
+    return bool(sep.max() < reserve)
+
+
 def _free_space_tracks(scene, spec):
     """Alternate contact layout and transfer path candidates, retaining all visible meshes."""
     graph = bpy.context.evaluated_depsgraph_get()
@@ -2516,6 +2530,11 @@ def _free_space_tracks(scene, spec):
             need = np.zeros_like(bend)
             confirmed = set()
             localized = {}
+            reserve = _pose_reserve(target.xyz, spec["offset_mm"] / scale, spec["tilt_deg"])
+            pad = max(0.0015 / units, reserve)
+            lateral = _unit(np.cross(up, np.eye(3)[np.argmin(np.abs(up))]))
+            basis = np.stack([lateral, np.cross(up, lateral)], axis=1)
+            nearby = {}
             # Guard both integer endpoints of every quarter-frame swept-slab conflict.
             for tick in range(4 * (hi - lo) + 1):
                 j = tick // 4
@@ -2528,14 +2547,22 @@ def _free_space_tracks(scene, spec):
                     other = _Surface(scene.objects[n], graph)
                     if n in shift:
                         other = _placed(other, shift[n])
-                    if not cargo.intersects(other) or (cargo.center - other.center) @ up < 0:
+                    if (cargo.center - other.center) @ up < 0:
                         continue
                     dz = (other.xyz @ up).max() - (cargo.xyz @ up).min()
-                    if not 0.00025 / units < dz < 0.92 * extent:
+                    if reserve and -pad < dz < 0.92 * extent and _crossing_span(cargo, other, basis, pad):
+                        nearby.setdefault(n, []).append((j, int(tick % 4 > 0), dz + pad))
+                    if not 0.00025 / units < dz < 0.92 * extent or not cargo.intersects(other):
                         continue
                     localized.setdefault(n, []).append((j, int(tick % 4 > 0), dz + 0.0015 / units))
                     if n not in confirmed and _strict_overlap(cargo, other, 0.00005 / units) is not None:
                         confirmed.add(n)
+            for n, times in nearby.items():
+                # Never treat intended support at departure or landing as an obstacle.
+                if times[0][0] < 2 or times[-1][0] + times[-1][1] >= len(need) - 2:
+                    continue
+                localized[n] = times
+                confirmed.add(n)
             for n in confirmed:
                 for j, extra, height in localized[n]:
                     need[j : j + extra + 1] = np.maximum(need[j : j + extra + 1], height)
@@ -2544,7 +2571,14 @@ def _free_space_tracks(scene, spec):
                 if candidate is not None and candidate.max() <= extent:
                     bend = candidate
                     events.append(
-                        dict(body=body, start=lo, end=hi, mm=float(bend.max() * scale), obstacles=sorted(confirmed))
+                        dict(
+                            body=body,
+                            start=lo,
+                            end=hi,
+                            mm=float(bend.max() * scale),
+                            obstacles=sorted(confirmed),
+                            reserve_mm=float(reserve * scale),
+                        )
                     )
         for i, h in enumerate(bend):
             if h > 0:
@@ -2603,7 +2637,7 @@ def _blend_s(t):
     return t**3 * (10 + t * (-15 + 6 * t))
 
 
-def _return_center(points, up, floor, tool_size):
+def _return_center(points, up, floor, tool_size, plateau=0.0):
     """Join two open configurations with eased ascent, translation and descent."""
     count = len(points)
     if count < 5:
@@ -2617,7 +2651,8 @@ def _return_center(points, up, floor, tool_size):
     arc = max(float(np.quantile(points @ up, 0.80)), floor, z0, z1)
     if arc - min(z0, z1) > tool_size * 2:
         return None
-    height = np.where(u < 0.5, z0 + (arc - z0) * _blend_s(2 * u), z1 + (arc - z1) * _blend_s(2 * (1 - u)))
+    duration = 0.5 * (1.0 - plateau)
+    height = np.where(u < 0.5, z0 + (arc - z0) * _blend_s(u / duration), z1 + (arc - z1) * _blend_s((1 - u) / duration))
     # Finish more of the vertical motion before sweeping laterally past the support.
     u0 = 0.23
     p = start[None, :] + _blend_s((u - u0) / (1 - 2 * u0))[:, None] * horiz[None, :]
@@ -2690,7 +2725,7 @@ def _return_tracks(scene, spec):
                 if size <= 0 or (not events and speeds.max() < max(0.16 * size, 2.0 * np.median(speeds))):
                     continue
                 floor = max(obstacle) + max(base) + max(0.02 * size, 0.003 / scene.unit_settings.scale_length)
-                fit = _return_center(x, up, floor, size)
+                fit = _return_center(x, up, floor, size, spec["plateau"])
                 if fit is None:
                     continue
                 peak = float(np.linalg.norm(np.diff(fit, axis=0), axis=1).max())
@@ -2709,7 +2744,13 @@ def _return_tracks(scene, spec):
                             )
                         edits.setdefault(tool.name, {})[f] = np.asarray(tool.location).copy() + value
                 history.append(
-                    dict(first=lo, last=hi, step_before_mm=float(speeds.max() * scale), step_after_mm=peak * scale)
+                    dict(
+                        first=lo,
+                        last=hi,
+                        step_before_mm=float(speeds.max() * scale),
+                        step_after_mm=peak * scale,
+                        plateau=spec["plateau"],
+                    )
                 )
         # Only straight-line the actuator's own transient contact intervals.
         if spec["straighten"]:

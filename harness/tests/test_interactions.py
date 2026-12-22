@@ -379,6 +379,9 @@ def test_unloaded_return_keeps_boundary_and_does_not_merge_simultaneous_grasps()
     x = np.zeros((13, 3))
     x[6:, 1] = 2.2
     z = ns["_return_center"](x, np.array([0.0, 0.0, 1.0]), 1.0, 2.0)
+    plateau = ns["_return_center"](x, np.array([0.0, 0.0, 1.0]), 1.0, 2.0, 0.4)
+    assert np.allclose(plateau[4:9, 2], 1.0)
+    assert np.allclose(plateau[:, :2], z[:, :2])
     assert (z[[0, -1]] == x[[0, -1]]).all()
     assert z[6, 2] >= 1.0 and np.linalg.norm(np.diff(z, axis=0), axis=1).max() < 2.2
     assert ns["_return_center"](x, np.array([0.0, 0.0, 1.0]), 5.0, 2.0) is None
@@ -391,3 +394,36 @@ def test_unloaded_return_keeps_boundary_and_does_not_merge_simultaneous_grasps()
     assert len(g) == 1 and [(lo, h) for lo, h, _ in g[0][1]] == [(1, 3), (8, 10), (15, 16)]
     contract["windows"][1] = [3, 4, 5]
     assert not list(ns["_idle_windows"](contract))
+
+
+def test_reserved_displacement_bounds_rotated_vertices_and_rejects_invalid_requests(tmp_path):
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    tree.body = [
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {"_pose_reserve", "_crossing_span"}
+    ]
+    ns = {"np": np}
+    exec(compile(tree, str(f), "exec"), ns)
+    x = np.array([[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    assert ns["_pose_reserve"](x, 0.1, 60) == pytest.approx(1.1)
+    assert ns["_pose_reserve"](x + 4, 0, 0) == 0
+    a, b = SimpleNamespace(xyz=x), SimpleNamespace(xyz=x + [2.1, 0.0, -4.0])
+    assert ns["_crossing_span"](a, b, np.eye(3)[:, :2], 0.2)
+    assert not ns["_crossing_span"](a, b, np.eye(3)[:, :2], 0.05)
+    p = tmp_path / "source.blend"
+    p.write_bytes(b"fixture")
+    for args in (
+        {"tilt_tolerance_deg": float("nan")},
+        {"position_tolerance_mm": -0.1},
+        {"position_tolerance_mm": 0.2},
+        {"transfer_plateau": 1.1},
+        {"transfer_plateau": 0.2},
+    ):
+        with pytest.raises(ValueError, match="tolerance|plateau"):
+            check.prepare_contact_geometry(p, tmp_path / "out", {"groups": [["body"]]}, **args)

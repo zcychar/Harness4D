@@ -972,7 +972,10 @@ def prepare_contact_geometry(
     align_faces: bool = False,
     plan_clearance: bool = False,
     plan_carry: bool = False,
+    position_tolerance_mm: float = 0.0,
+    tilt_tolerance_deg: float = 0.0,
     connect_transfers: bool = False,
+    transfer_plateau: float = 0.0,
     limit_overshoot: bool = False,
     floor_z: float | None = None,
 ) -> dict[str, Any]:
@@ -987,11 +990,14 @@ def prepare_contact_geometry(
     The alignment assumes the two 0.15 mm collision margins used by the hold probe.
     After auditing that copy, plan_clearance or plan_carry proposes a separate route
     with limited placement changes or smooth shared vertical detours, respectively.
+    For an uncertain grasp, reserve the translation and worst-case angular
+    displacement at the farthest payload vertex while crossing other bodies.
     Only use floor_z for a known horizontal support in scene coordinates. Recheck the
     new full scene, including subframes and support, before considering promotion.
     On the audited result, connect_transfers joins abrupt open-jaw transfers outside
     the declared grips. limit_overshoot bounds interpolation on short closure
     segments with crossing-free endpoints. Always recheck native subframes.
+    transfer_plateau is the fraction of each return spent at full clearance.
 
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
@@ -1011,6 +1017,12 @@ def prepare_contact_geometry(
     settings: dict[str, Any] = {"groups": contract["groups"]}
     if align_faces and approach_from is None:
         raise ValueError("Face alignment needs a grip report")
+    if not np.isfinite(position_tolerance_mm) or position_tolerance_mm < 0 or not 0 <= tilt_tolerance_deg <= 90:
+        raise ValueError("Invalid pose tolerances")
+    if not plan_carry and (position_tolerance_mm or tilt_tolerance_deg):
+        raise ValueError("Pose tolerances require carry planning")
+    if not 0 <= transfer_plateau < 1 or (transfer_plateau and not connect_transfers):
+        raise ValueError("Expected a plateau fraction in [0, 1) on a return transfer")
     if connect_transfers or limit_overshoot:
         if approach_from is None or plan_carry or plan_clearance or align_faces:
             raise ValueError("Join only after a separate grip or carry audit")
@@ -1019,11 +1031,19 @@ def prepare_contact_geometry(
             for tick, pairs in approach_from["events"]
             for a, b in pairs
         ]
-        settings.update(connect=connect_transfers, straighten=limit_overshoot, signals=signals)
+        settings.update(
+            connect=connect_transfers, straighten=limit_overshoot, signals=signals, plateau=transfer_plateau
+        )
     if plan_carry or plan_clearance:
         if approach_from is None or align_faces:
             raise ValueError("Plan transfers from a separately audited approach")
-        settings.update(clearance=plan_clearance, detour=plan_carry, floor=floor_z)
+        settings.update(
+            clearance=plan_clearance,
+            detour=plan_carry,
+            floor=floor_z,
+            offset_mm=position_tolerance_mm,
+            tilt_deg=tilt_tolerance_deg,
+        )
     if approach_from is not None:
         if layout_from is not None:
             raise ValueError("Separate geometry proposals")
