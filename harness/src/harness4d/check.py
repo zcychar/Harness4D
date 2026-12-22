@@ -970,6 +970,9 @@ def prepare_contact_geometry(
     layout_from: dict[str, Any] | None = None,
     approach_from: dict[str, Any] | None = None,
     align_faces: bool = False,
+    plan_clearance: bool = False,
+    plan_carry: bool = False,
+    floor_z: float | None = None,
 ) -> dict[str, Any]:
     """Prepare an isolated candidate for seam repair or support-aware rigid placement.
 
@@ -980,6 +983,10 @@ def prepare_contact_geometry(
     windows. Only the gripper is keyed. Optionally align opposed planar contact faces.
     Both the resulting approach and the moving hold need a separate free-body replay.
     The alignment assumes the two 0.15 mm collision margins used by the hold probe.
+    After auditing that copy, plan_clearance or plan_carry proposes a separate route
+    with limited placement changes or smooth shared vertical detours, respectively.
+    Only use floor_z for a known horizontal support in scene coordinates. Recheck the
+    new full scene, including subframes and support, before considering promotion.
 
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
@@ -999,6 +1006,10 @@ def prepare_contact_geometry(
     settings: dict[str, Any] = {"groups": contract["groups"]}
     if align_faces and approach_from is None:
         raise ValueError("Face alignment needs a grip report")
+    if plan_carry or plan_clearance:
+        if approach_from is None or align_faces:
+            raise ValueError("Plan transfers from a separately audited approach")
+        settings.update(clearance=plan_clearance, detour=plan_carry, floor=floor_z)
     if approach_from is not None:
         if layout_from is not None:
             raise ValueError("Separate geometry proposals")
@@ -1055,7 +1066,9 @@ def prepare_contact_geometry(
         if not any(r["changed"] for r in records.values()):
             shutil.copyfile(path, work / "result.blend")
         result = dict(
-            operation="approach" if approach_from is not None else ("layout" if layout_from is not None else "shell"),
+            operation="transport"
+            if plan_carry or plan_clearance
+            else ("approach" if approach_from is not None else ("layout" if layout_from is not None else "shell")),
             parent_sha256=sha,
             records=records,
             blend_sha256=hashlib.sha256((work / "result.blend").read_bytes()).hexdigest(),

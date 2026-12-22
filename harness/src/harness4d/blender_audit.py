@@ -2319,12 +2319,254 @@ def _stage_grip(scene, spec):
     return records
 
 
+def _smooth_floor(minimum):
+    """Smooth nonnegative height envelope, fixed endpoint positions and first differences."""
+    lower = np.array(minimum, dtype=float)
+    if len(lower) < 6 or (lower[[0, 1, -2, -1]] > 0).any():
+        return None
+    n = len(lower)
+    q = np.eye(n)
+    for order, weight in enumerate([2.0, 14.0, 12.0], 1):
+        d = np.diff(np.eye(n), n=order, axis=0)
+        q += weight * d.T @ d
+    # Minimize x'Qx with x>=lower using projected Gauss-Seidel on its dual.
+    h = np.linalg.inv(q[2:-2, 2:-2])
+    rhs = lower[2:-2]
+    z = np.zeros_like(rhs)
+    x = z.copy()
+    for _ in range(240):
+        change = 0.0
+        for j in range(len(z)):
+            delta = max(-z[j], (rhs[j] - x[j]) / h[j, j])
+            x += delta * h[:, j]
+            z[j] += delta
+            change = max(change, abs(delta))
+        if change < 1.0e-9:
+            break
+    return np.pad(np.maximum(x, rhs), 2)
+
+
+def _free_space_tracks(scene, spec):
+    """Alternate contact layout and transfer path candidates, retaining all visible meshes."""
+    graph = bpy.context.evaluated_depsgraph_get()
+    units = scene.unit_settings.scale_length
+    scale = 1000 * units
+    up = _unit(-np.array(scene.gravity))
+    first, last = scene.frame_start, scene.frame_end
+    fps = scene.render.fps / scene.render.fps_base
+    population = sum(spec["groups"], [])
+    groups = {n: group for group in spec["groups"] for n in group}
+    spans = []
+    for i, (names, times) in enumerate(zip(spec["grasps"], spec["windows"], strict=True)):
+        body, a, b = names
+        if i not in spec["held"] or not times or len(groups[body]) != 1 or b not in groups[a]:
+            continue
+        if scene.objects[body].parent or scene.objects[body].constraints:
+            continue
+        if any(scene.objects[n].parent == scene.objects[body] for n in groups[a]):
+            continue
+        for part in np.split(times, np.flatnonzero(np.diff(times) != 1) + 1):
+            if len(part) < 6:
+                continue
+            lo, hi = int(part[0]), int(part[-1])
+            scene.frame_set(lo)
+            if min(_Surface(scene.objects[n], graph).size for n in (a, b)) < _Surface(scene.objects[body], graph).size:
+                continue
+            spans.append((body, a, b, lo, hi))
+    if not spans:
+        return {}
+    payloads = list(dict.fromkeys(row[0] for row in spans))
+    shift = {name: np.zeros(3) for name in payloads}
+    events = []
+    first_pose = {}
+    bound = {}
+    constraints = []
+    # Only destinations that are themselves grasped may move. A fixed fixture remains fixed.
+    if spec["clearance"]:
+        for body, a, b, lo, hi in spans:
+            for at, sign in ((lo, -1), (hi, 1)):
+                scene.frame_set(at)
+                pads = [_Surface(scene.objects[n], graph) for n in (a, b)]
+                direction = pads[1].center - pads[0].center
+                close = _unit(direction - (direction @ up) * up)
+                target = _Surface(scene.objects[body], graph)
+                side = _unit(np.cross(up, close))
+                width = np.ptp(target.xyz @ close)
+                bound[body] = min(bound.get(body, float("inf")), 0.12 * width)
+                for j in range(round(0.35 * fps) + 1):
+                    f = at + sign * j
+                    if not first <= f <= last:
+                        continue
+                    scene.frame_set(f)
+                    target = _Surface(scene.objects[body], graph)
+                    tools = [_Surface(scene.objects[n], graph) for n in groups[a]]
+                    for key in payloads:
+                        if key == body:
+                            continue
+                        obstacle = _Surface(scene.objects[key], graph)
+                        delta = obstacle.center - target.center
+                        if abs(delta @ up) > 0.55 * np.ptp(target.xyz @ up):
+                            continue
+                        normal = close * np.sign(delta @ close)
+                        edge = (obstacle.xyz @ normal).min()
+                        aisle = edge - (target.xyz @ normal).max()
+                        if not -0.001 / units < aisle < 0.4 * width:
+                            continue
+                        for tool in tools:
+                            if not tool.intersects(obstacle):
+                                continue
+                            z = (tool.xyz @ up) <= (obstacle.xyz @ up).max() + 0.001 / units
+                            if not z.any():
+                                continue
+                            x = tool.xyz[z]
+                            if (x @ side).max() < (obstacle.xyz @ side).min() or (x @ side).min() > (
+                                obstacle.xyz @ side
+                            ).max():
+                                continue
+                            required = (x @ normal).max() - edge + 0.00075 / units
+                            if required > 0:
+                                constraints.append((body, key, normal, required))
+        # Simultaneous row projections, shared minimum displacement across both ends.
+        for _ in range(50):
+            for left, right, axis, need in constraints:
+                d = max(0.0, need - (shift[right] - shift[left]) @ axis) * 0.5
+                shift[left] -= d * axis
+                shift[right] += d * axis
+        if any(np.linalg.norm(shift[n]) > bound[n] for n in payloads):
+            return {
+                "space": dict(
+                    changed=False,
+                    reason="Required displacement too large",
+                    mm={n: float(np.linalg.norm(shift[n]) * scale) for n in payloads},
+                )
+            }
+        if any((shift[right] - shift[left]) @ axis < need - 1.0e-6 / units for left, right, axis, need in constraints):
+            return {"space": dict(changed=False, reason="Incompatible resting positions")}
+        for body, a, b, lo, hi in spans:
+            for f in (max(first, lo - 1), min(last, hi + 1)):
+                scene.frame_set(f)
+                target = _Surface(scene.objects[body], graph)
+                fixed = {
+                    n: _Surface(scene.objects[n], graph) for n in population if n not in payloads and n not in groups[a]
+                }
+                before = _floor_witnesses(target, fixed, up, units)
+                after = _floor_witnesses(_placed(target, shift[body]), fixed, up, units)
+                if before.keys() != after.keys() or any(abs(before[n] - after[n]) > 0.0001 for n in before):
+                    return {"space": dict(changed=False, reason="Lost support")}
+                if not before:
+                    if not np.allclose(up, [0, 0, 1], atol=1e-5):
+                        return {"space": dict(changed=False, reason="Unknown support")}
+                    try:
+                        contact = _initial_support(scene, graph, target, [], fixed, units, spec.get("floor"))
+                        proposed = _initial_support(
+                            scene, graph, _placed(target, shift[body]), [], fixed, units, spec.get("floor")
+                        )
+                    except ValueError:
+                        return {"space": dict(changed=False, reason="Unknown support")}
+                    if contact[0] != proposed[0] or abs(contact[1] - proposed[1]) * scale > 0.1:
+                        return {"space": dict(changed=False, reason="Support changed")}
+    offsets = {n: {f: q for f in range(first, last + 1)} for n, q in shift.items() if np.linalg.norm(q) > 1e-9}
+    placed = bool(offsets)
+    schedule = {}
+    for body, a, b, lo, hi in spans:
+        bend = np.zeros(hi - lo + 1)
+        if spec["detour"]:
+            scene.frame_set(lo)
+            target = _Surface(scene.objects[body], graph)
+            extent = np.ptp(target.xyz @ up)
+            need = np.zeros_like(bend)
+            confirmed = set()
+            localized = {}
+            # Guard both integer endpoints of every quarter-frame swept-slab conflict.
+            for tick in range(4 * (hi - lo) + 1):
+                j = tick // 4
+                scene.frame_set(lo + j, subframe=(tick % 4) / 4)
+                raw = _Surface(scene.objects[body], graph)
+                cargo = _placed(raw, shift[body])
+                for n in population:
+                    if n == body or n in groups[a]:
+                        continue
+                    other = _Surface(scene.objects[n], graph)
+                    if n in shift:
+                        other = _placed(other, shift[n])
+                    if not cargo.intersects(other) or (cargo.center - other.center) @ up < 0:
+                        continue
+                    dz = (other.xyz @ up).max() - (cargo.xyz @ up).min()
+                    if not 0.00025 / units < dz < 0.92 * extent:
+                        continue
+                    localized.setdefault(n, []).append((j, int(tick % 4 > 0), dz + 0.0015 / units))
+                    if n not in confirmed and _strict_overlap(cargo, other, 0.00005 / units) is not None:
+                        confirmed.add(n)
+            for n in confirmed:
+                for j, extra, height in localized[n]:
+                    need[j : j + extra + 1] = np.maximum(need[j : j + extra + 1], height)
+            if need.max() > 0:
+                candidate = _smooth_floor(need)
+                if candidate is not None and candidate.max() <= extent:
+                    bend = candidate
+                    events.append(
+                        dict(body=body, start=lo, end=hi, mm=float(bend.max() * scale), obstacles=sorted(confirmed))
+                    )
+        for i, h in enumerate(bend):
+            if h > 0:
+                offsets.setdefault(body, {})[lo + i] = shift[body] + up * h
+        margin = round(0.58 * fps)
+        for f in range(max(first, lo - margin), min(last, hi + margin) + 1):
+            d = max(lo - f, f - hi, 0)
+            weight = _approach_phase(d / fps)[2]
+            val = shift[body] * weight
+            if not d:
+                val = val + up * bend[f - lo]
+            key = (groups[a][0], f)
+            if key not in schedule or d < schedule[key][0]:
+                schedule[key] = d, groups[a], val
+    for (_, f), (_, names, q) in schedule.items():
+        if np.linalg.norm(q) > 1e-9:
+            for n in names:
+                offsets.setdefault(n, {})[f] = q
+    if not offsets:
+        return {}
+    # Separate additive track. The original translation, orientation and dimensions are kept intact.
+    for n, tr in offsets.items():
+        obj = scene.objects[n]
+        if obj.children or obj.constraints or obj.parent_type != "OBJECT":
+            raise ValueError("Cannot isolate object translation")
+    resting = {n: np.array(scene.objects[n].delta_location) for n in offsets}
+    for f in range(first, last + 1):
+        scene.frame_set(f)
+        for n, tr in offsets.items():
+            obj = scene.objects[n]
+            if np.linalg.norm(np.asarray(obj.delta_location) - resting[n]) > 1e-8:
+                raise ValueError("Additive translation already occupied")
+            q = tr.get(f, np.zeros(3))
+            if obj.parent:
+                q = np.linalg.solve(np.array(obj.parent.matrix_world @ obj.matrix_parent_inverse)[:3, :3], q)
+            first_pose.setdefault(n, {})[f] = q + resting[n]
+    for n, tr in first_pose.items():
+        obj = scene.objects[n]
+        if obj.animation_data and obj.animation_data.action:
+            obj.animation_data.action = obj.animation_data.action.copy()
+        for f, q in tr.items():
+            obj.delta_location = q
+            obj.keyframe_insert(data_path="delta_location", frame=f)
+    scene.frame_set(first)
+    return {
+        "space": dict(
+            changed=True,
+            placements={n: (v * scale).tolist() for n, v in shift.items()} if placed else {},
+            detours=events,
+        )
+    }
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
     graph = bpy.context.evaluated_depsgraph_get()
     data = json.loads(request.read_text())
-    if "held" in data:
+    if "detour" in data:
+        records = _free_space_tracks(scene, data)
+    elif "held" in data:
         records = _stage_grip(scene, data)
     elif "persistent" in data:
         changes = _fixed_layout(scene, data["groups"], data["persistent"])

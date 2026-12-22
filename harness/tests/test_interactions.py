@@ -293,3 +293,38 @@ def test_pickup_retains_failures_despite_matching_peak():
     y[2, 0, 2] = 0
     y[3, 0, 2] = 30
     assert not fn(x, y, q, q, 1, 2)["on_time"]
+
+
+def test_envelope_smooths_a_barrier_and_honors_fixed_endpoints():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_smooth_floor"]
+    ns = {"np": np}
+    exec(compile(tree, str(f), "exec"), ns)
+    floor = np.zeros(18)
+    floor[10] = 0.05
+    floor[13] = 0.028
+    fn = ns["_smooth_floor"]
+    result = fn(floor)
+    assert np.all(result >= floor)
+    assert np.all(result[[0, 1, -2, -1]] == 0)
+    assert np.linalg.norm(np.diff(result, 2)) < np.linalg.norm(np.diff(floor, 2))
+    assert np.allclose(fn(floor[::-1]), result[::-1], atol=1.0e-6)
+    floor[1] = 0.01
+    assert fn(floor) is None
+
+
+def test_transfer_requires_separate_parent_audit(tmp_path):
+    from harness4d.check import prepare_contact_geometry
+
+    p = tmp_path / "a.blend"
+    p.write_bytes(b"parent")
+    for kwarg in (dict(plan_carry=True), dict(plan_clearance=True)):
+        with pytest.raises(ValueError, match="separately audited"):
+            prepare_contact_geometry(p, tmp_path, dict(groups=[["a"], ["b"]]), **kwarg)
+    assert p.read_bytes() == b"parent"
