@@ -73,6 +73,56 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
 
 @pytest.mark.blender
 @pytest.mark.skipif(not HAS_BLENDER, reason="Headless Blender executable not installed.")
+def test_merged_islands_are_a_review_hint_and_not_a_pickup(tmp_path: Path) -> None:
+    path = tmp_path / "assembly.blend"
+    script = tmp_path / "assembly.py"
+    script.write_text(
+        """import bpy, sys
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.frame_start, scene.frame_end = 1, 3
+links = []
+for x, dims in [(-.025, (.018, .018, .18)), (.025, (.018, .018, .18)), (0., (.044, .030, .028))]:
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(x, 0., .25))
+    obj=bpy.context.object
+    obj.scale=dims
+    links.append(obj)
+for o in links:
+    o.select_set(True)
+bpy.ops.object.join()
+bpy.context.object.name='assembly'
+bpy.ops.mesh.primitive_cube_add(size=.1, location=(1., 0., 0.))
+bpy.context.object.name='far'
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
+"""
+    )
+    subprocess.run(
+        [
+            PATHS.blender_bin,
+            "-b",
+            "--factory-startup",
+            "--disable-autoexec",
+            "--python-exit-code",
+            "2",
+            "-P",
+            str(script),
+            "--",
+            str(path),
+        ],
+        check=True,
+    )
+    data = run_interaction_pass(path, tmp_path / "check", dict(groups=[["assembly"], ["far"]], grasps=[]))
+    assert not data["crossings"] and not data["linked_surfaces"]
+    assert not data["contacts"] and not data["probes"]
+    (pair,) = data["link_checks"]
+    assert pair["internal"] == dict(observed=3, crossing=0, windows=[])
+    (shared,) = pair["shared_islands"]
+    assert shared["windows"] == [[1, 3]] and shared["crossing"] == 3
+    assert not summarize_interactions(data)["internal_conflict"]
+
+
+@pytest.mark.blender
+@pytest.mark.skipif(not HAS_BLENDER, reason="Headless Blender executable not installed.")
 def test_opposing_faces_inside_one_assembly(tmp_path: Path) -> None:
     path = tmp_path / "internal.blend"
     script = tmp_path / "internal.py"

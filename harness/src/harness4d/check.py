@@ -532,6 +532,24 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                     "Check the opening limit before interpreting bilateral proximity."
                 )
         shown = set()
+        for item in info.get("link_checks", []):
+            tool, inside = item["tool"], item["internal"]
+            if not inside["crossing"] and not item["shared_islands"]:
+                continue
+            shown.add(tool)
+            lines.append(
+                f"- Between links of `{tool}`: {inside['crossing']}/{inside['observed']} native frames "
+                f"with intersecting surfaces. Windows: {inside['windows'][:4]}. "
+                f"Vertex seeds: {item['link_vertices']}. Opening range {item['aperture_range_mm']:.3f} mm."
+            )
+            for part in item["shared_islands"][:3]:
+                lines.append(
+                    f"  - In this same mesh, the island containing vertex {part['vertex']} "
+                    f"({part['vertices']} vertices) intersects both links in "
+                    f"{part['crossing']}/{inside['observed']} frames. Inspect {part['windows'][:3]}. "
+                    "Check for an intended mount or a payload accidentally fused to the tool. "
+                    "Separate independent bodies before measuring a grasp."
+                )
         for item in info.get("linked_surfaces", [])[:5]:
             tool = item["tool"]
             inside = item.get("internal")
@@ -1822,7 +1840,7 @@ def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
     held = sum(p["held"] for p in data["probes"])
     pads = data.get("pad_intersections", [])
     internal_conflict = any(pair["ticks"] for pair in pads) or any(
-        x.get("internal", {}).get("crossing") for x in data.get("linked_surfaces", [])
+        x.get("internal", {}).get("crossing") for key in ("link_checks", "linked_surfaces") for x in data.get(key, [])
     )
     return dict(
         internal_conflict=internal_conflict,
@@ -1836,6 +1854,7 @@ def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
         first_events=data["events"][:3],
         pair_history=_pair_history(data),
         linked_surfaces=data.get("linked_surfaces", []),
+        link_checks=data.get("link_checks", []),
         invalid_links=data.get("invalid_links", []),
         substeps=data["substeps"],
         start=data["start"],

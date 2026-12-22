@@ -1060,7 +1060,9 @@ def test_unlabelled_links_need_unique_pair_and_temporal_evidence():
     p = Path(check.__file__).with_name("blender_audit.py")
     tree = ast.parse(p.read_text())
     tree.body = [
-        r for r in tree.body if isinstance(r, ast.FunctionDef) and r.name in {"_component_links", "_link_evidence"}
+        r
+        for r in tree.body
+        if isinstance(r, ast.FunctionDef) and r.name in {"_component_links", "_link_checks", "_link_evidence"}
     ]
     ns = dict(np=np, combinations=combinations)
     exec(compile(tree, str(p), "exec"), ns)
@@ -1075,6 +1077,11 @@ def test_unlabelled_links_need_unique_pair_and_temporal_evidence():
         pair.append(x)
     xyz = np.vstack([*pair, points * 3])
     assert len(ns["_component_links"](xyz, faces)) == 2
+    rest = []
+    links = ns["_component_links"](xyz, faces, remainder=rest)
+    assert len(links) == 2 and len(rest) == 1
+    np.testing.assert_array_equal(rest[0][0], np.arange(16, 24))
+    np.testing.assert_array_equal(rest[0][1], fs)
     assert ns["_component_links"](xyz * [1, 0.01, 1], faces) is None
     target = [[1, 0.4, 0.5, [0.0, 0.0, 0.0]], [2, 0.2, None, [0.0, 0.0, 1.0]], [3, 1.0, 1.0, [0.0, 0.0, 2.0]]]
     history = dict(
@@ -1105,6 +1112,45 @@ def test_unlabelled_links_need_unique_pair_and_temporal_evidence():
     assert len(ns["_link_evidence"](history)) == 1
     target[2][-1] = target[1][-1]
     assert not ns["_link_evidence"](history)
+
+
+def test_internal_links_are_not_hidden_by_a_missing_external_target():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    path = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(path.read_text())
+    tree.body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"_link_checks", "_link_evidence"}
+    ]
+    ns = dict(np=np)
+    exec(compile(tree, str(path), "exec"), ns)
+    shared = {
+        16: dict(vertex=16, vertices=8, diagonal_mm=3.0, frames=[1, 3]),
+        24: dict(vertex=24, vertices=30, diagonal_mm=40.0, frames=[1, 2, 3]),
+    }
+    entry = dict(valid=True, openings_mm=[1.0, 1.0, 1.0], seeds=[0, 8], internal=[], shared=shared, targets={})
+    history = dict(assembly=entry)
+    assert ns["_link_evidence"](history) == []
+    physical = ns["_link_checks"](history)
+    assert physical[0]["shared_islands"][0]["vertex"] == 24
+    assert physical[0]["shared_islands"][1]["windows"] == [[1, 1], [3, 3]]
+    raw = dict(events=[], samples=3, crossings=0, contacts=[], probes=[], substeps=1, start=1, link_checks=physical)
+    info = summarize_interactions(raw)
+    assert not info["internal_conflict"] and not info["expected"] and not info["crossings"]
+    report = check.format_check4d_report_md(dict(interaction=info), "f" * 64)
+    assert "island containing vertex 24" in report and "intersects both links in 3/3" in report
+    entry["internal"] = [2]
+    raw["link_checks"] = ns["_link_checks"](history)
+    info = summarize_interactions(raw)
+    assert info["internal_conflict"] and not info["crossings"]
+    assert raw["link_checks"][0]["internal"]["windows"] == [[2, 2]]
+    entry.update(valid=False)
+    assert ns["_link_checks"](history) == []
 
 
 def test_summary_separates_verified_transfer_from_open_pickup():

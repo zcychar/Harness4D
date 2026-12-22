@@ -2251,7 +2251,7 @@ def _motion_curves(scene):
                 yield c
 
 
-def _component_links(xyz, faces):
+def _component_links(xyz, faces, *, remainder=None):
     """Find an unambiguous pair of elongated islands in a larger mesh.
 
     Only an observation. Parallel trim and other decorative features may also match.
@@ -2305,11 +2305,25 @@ def _component_links(xyz, faces):
             fs = tri[labels[tri[:, 0]] == labels[indices[0]]]
             pieces.append((indices, np.searchsorted(indices, fs).tolist()))
         matches.append(pieces)
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    pair = matches[0]
+    if remainder is not None:
+        # Keep original vertex indices. An independently moving object may
+        # have been authored as another island inside this very same mesh.
+        used = {labels[indices[0]] for indices, _ in pair}
+        for island in ids:
+            if island in used:
+                continue
+            fs = tri[labels[tri[:, 0]] == island]
+            if len(fs):
+                indices = np.flatnonzero(labels == island)
+                remainder.append((indices, np.searchsorted(indices, fs).tolist()))
+    return pair
 
 
 def _observe_links(routers, history, meshes, group, units, frame):
-    for name, (links, count, faces) in routers.items():
+    for name, (links, count, faces, others) in routers.items():
         tool = meshes[name]
         if len(tool.xyz) != count or tool.faces != faces:
             history[name]["valid"] = False
@@ -2319,6 +2333,20 @@ def _observe_links(routers, history, meshes, group, units, frame):
         if pads[0].intersects(pads[1]):
             rec["internal"].append(int(frame))
         rec["openings_mm"].append(float(np.linalg.norm(pads[0].center - pads[1].center) * units * 1000))
+        for indices, triangles in others:
+            island = _Surface.fragment(tool.xyz, indices, triangles)
+            if all(pad.intersects(island) for pad in pads):
+                # A common attachment is also possible. Do not infer that the
+                # island is a free body or count this as an external collision.
+                seed = int(indices[0])
+                if seed not in rec["shared"]:
+                    rec["shared"][seed] = dict(
+                        vertex=seed,
+                        vertices=len(indices),
+                        diagonal_mm=float(island.size * units * 1000),
+                        frames=[],
+                    )
+                rec["shared"][seed]["frames"].append(int(frame))
         for target, body in meshes.items():
             if group[name] == group[target]:
                 continue
@@ -2338,22 +2366,46 @@ def _observe_links(routers, history, meshes, group, units, frame):
             )
 
 
-def _link_evidence(history):
-    """Detect co-motion and report gaps for a second pass, never grant a grasp verdict."""
+def _link_checks(history):
+    """Do not let target discovery hide self-crossings and compound geometry."""
+
+    def windows(values):
+        frames = np.asarray(values, dtype=int)
+        return [[int(s[0]), int(s[-1])] for s in np.split(frames, 1 + np.flatnonzero(np.diff(frames) > 1)) if s.size]
+
     result = []
     for name, rec in history.items():
         if not rec["valid"] or not rec["openings_mm"]:
             continue
-        span = float(np.ptp(rec["openings_mm"]))
-        # The tool can intersect itself before it even approaches any moving target.
-        internal = np.asarray(rec["internal"], dtype=int)
-        self_check = dict(
-            observed=len(rec["openings_mm"]),
-            crossing=len(internal),
-            windows=[
-                [int(s[0]), int(s[-1])] for s in np.split(internal, 1 + np.flatnonzero(np.diff(internal) > 1)) if s.size
-            ],
+        shared = []
+        for witness in rec.get("shared", {}).values():
+            item = witness.copy()
+            frames = item.pop("frames")
+            shared.append(dict(item, crossing=len(frames), windows=windows(frames)))
+        result.append(
+            dict(
+                tool=name,
+                link_vertices=rec.get("seeds", []),
+                aperture_range_mm=float(np.ptp(rec["openings_mm"])),
+                internal=dict(
+                    observed=len(rec["openings_mm"]),
+                    crossing=len(rec["internal"]),
+                    windows=windows(rec["internal"]),
+                ),
+                shared_islands=sorted(shared, key=lambda a: (-a["diagonal_mm"], a["vertex"])),
+            )
         )
+    return result
+
+
+def _link_evidence(history):
+    """Detect co-motion and report gaps for a second pass, never grant a grasp verdict."""
+    result = []
+    for item in _link_checks(history):
+        name = item["tool"]
+        rec = history[name]
+        span = item["aperture_range_mm"]
+        self_check = item["internal"]
         for target, obs in rec["targets"].items():
             if len(obs) < 3:
                 continue
@@ -2540,10 +2592,18 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep, rotation_
             for n, obj in meshes.items():
                 if n in declared:
                     continue
-                parts = _component_links(obj.xyz, obj.faces)
+                others = []
+                parts = _component_links(obj.xyz, obj.faces, remainder=others)
                 if parts is not None:
-                    routers[n] = (parts, len(obj.xyz), obj.faces)
-                    history[n] = dict(valid=True, openings_mm=[], targets={}, internal=[])
+                    routers[n] = (parts, len(obj.xyz), obj.faces, others)
+                    history[n] = dict(
+                        valid=True,
+                        openings_mm=[],
+                        targets={},
+                        internal=[],
+                        shared={},
+                        seeds=[int(indices[0]) for indices, _ in parts],
+                    )
         if routers and j % substeps == 0:
             _observe_links(routers, history, meshes, group, units, start + j // substeps)
         if j % substeps or not grips:
@@ -2638,6 +2698,7 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep, rotation_
         path_error=path_error,
         events=events,
         linked_surfaces=_link_evidence(history),
+        link_checks=_link_checks(history),
         invalid_links=[name for name, rec in history.items() if not rec["valid"]],
         pad_intersections=[dict(pair=list(pair), ticks=ticks) for pair, ticks in internal.items()],
         windows=pending,
