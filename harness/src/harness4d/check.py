@@ -996,7 +996,13 @@ def _summarize_pickup(report):
                 d["obstacle"] = dict(
                     mesh=culprit["actor"], volume_mm3=round(culprit["peak_mm3"], 3), sample=culprit["peak_step"]
                 )
-        if not v.get("complete"):
+        floor = r.get("floor_clearance")
+        if floor:
+            d["floor_min_mm"] = [round(a["min_mm"], 4) for a in floor["actors"]]
+        if floor and not floor["clear"]:
+            d["result"] = "load or finger crossed declared floor"
+            blocked = True
+        elif not v.get("complete"):
             d["result"] = "incomplete visible geometry" if v else "volume backend unavailable"
         elif r["started_open"] and not s.get("aperture_moved"):
             d["result"] = "no closing stroke"
@@ -1259,7 +1265,12 @@ def _mount_audit(row, contract, limit):
         controlled=None,
     )
     if complete and timing is not None:
-        summary["controlled"] = bool(row["mount_test"]["passed"] and summary["above"] == 0 and _sustained_seat(timing))
+        summary["controlled"] = bool(
+            row["mount_test"]["passed"]
+            and summary["above"] == 0
+            and _sustained_seat(timing)
+            and row.get("floor_clearance", {}).get("clear", True)
+        )
     return summary
 
 
@@ -1357,6 +1368,9 @@ def validate_pickup(
     kinematic. With context=True all other declared meshes follow their original
     tracks as collision obstacles. Otherwise a small level support proxy is fitted
     under the initial position. floor_z is an optional known height in scene units.
+    In full context a declared floor covers the swept workspace. A load or
+    fingertip more than 0.5 mm below that plane precludes verification even
+    if it has passed completely through the support mesh.
     Unobservable starts, changing topology and insufficient lift are reported separately.
     The 48 or 240 Hz replay must sample the original frame times exactly.
     Supply overlap_limit_mm3 to audit the free object's actual contact volumes
@@ -1382,6 +1396,8 @@ def validate_pickup(
             raise ValueError("Invalid grasp windows")
     if type(rate) is not int or rate not in (48, 240):
         raise ValueError("Use a supported replay rate")
+    if floor_z is not None and (type(floor_z) not in (float, int) or not np.isfinite(floor_z)):
+        raise ValueError("Invalid floor height")
     root = Path(out_dir).resolve()
     path = Path(blend_path).resolve()
     dest = root / "pickup.json"
@@ -1445,7 +1461,8 @@ def validate_pickup(
                     if _mount is not None:
                         row["mount_audit"] = _mount_audit(row, contract, overlap_limit_mm3)
                     if context and stats["complete"] and row["status"] == "evaluated":
-                        row["verified_transport"] = bool(row["passed"] and stats["clear"])
+                        floor_ok = row.get("floor_clearance", {}).get("clear", floor_z is None)
+                        row["verified_transport"] = bool(row["passed"] and stats["clear"] and floor_ok)
                         if row["started_open"]:
                             row["verified_pickup"] = row["verified_transport"]
                             seating = stats["seating"]

@@ -1599,7 +1599,26 @@ def _mount_path(path, meta, low, units):
     ]
 
 
-def _hold_probe(snapshot, units, sequence=None, trace=None, *, rate=48, support=None, mount=None):
+def _support_span_mm(snapshot, track, units):
+    """Enclose the workspace about the load's initial origin, including rotations."""
+    positions = np.array([[pose[0] for pose in step] for step in track])
+    radius = np.array([np.linalg.norm(x - x.mean(0), axis=1).max() for x, _ in snapshot])
+    distance = np.abs(positions[:, :, :2] - snapshot[0][0].mean(0)[:2]) + radius[None, :, None]
+    return (distance.max((0, 1)) * 2.24 + 0.01 / units) * units * 1000
+
+
+def _floor_clearance(state, actual, rotations, floor_mm):
+    """Signed lowest vertex above the declared plane, independent of finite slab overlap."""
+    probes = []
+    for index, (vertices, _) in enumerate(state[:3]):
+        # Match single-precision coordinates imported by Blender in the scaled world.
+        verts = np.asarray(vertices, np.float32).astype(float) * 100
+        lo = actual[:, index, 2] - floor_mm + np.min(rotations[:, index, 2] @ verts.T, axis=1)
+        probes.append(dict(min_mm=float(lo.min()), step=int(np.argmin(lo)), below=int(np.sum(lo < -0.5))))
+    return dict(level_mm=float(floor_mm), tolerance_mm=0.5, actors=probes, clear=all(not p["below"] for p in probes))
+
+
+def _hold_probe(snapshot, units, sequence=None, trace=None, *, rate=48, support=None, support_span_mm=None, mount=None):
     """Isolated gravity test, no payload driver, optional explicit initial support, no stabilizer."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -1660,6 +1679,8 @@ def _hold_probe(snapshot, units, sequence=None, trace=None, *, rate=48, support=
         bpy.ops.mesh.primitive_cube_add(size=1, location=pos)
         slab = bpy.context.object
         span = np.ptp(snapshot[0][0], axis=0) * scale * 1.12
+        if support_span_mm is not None:
+            span = support_span_mm * 0.01
         slab.dimensions = (span[0], span[1], 0.1)
         bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
         bpy.ops.rigidbody.object_add()
@@ -1702,7 +1723,7 @@ def _initial_support(scene, graph, body, names, others, units, floor):
             continue
         surface = _Surface(scene.objects[name], graph)
         point, normal, _, _ = surface.tree().ray_cast(origin, (0, 0, -1), 3.01 * eps)
-        if point is not None and abs(point.z - low) <= eps and abs(normal.z) > 0.95:
+        if point is not None and abs(point.z - low) <= eps and normal.z > 0.95:
             options.append((abs(low - point.z), name, point.z))
     if options:
         _, name, height = min(options)
@@ -1776,6 +1797,9 @@ def _pickup_record(scene, graph, grip, span, population, data):
         first=first,
         peak=int(np.argmax(lift)),
     )
+    # Other geometry can support the load initially without supporting its entire motion.
+    if data["context"] and data["floor"] is not None:
+        return meta, state, snapshots, data["floor"]
     return meta, state, snapshots, plane if proxy else None
 
 
@@ -1853,7 +1877,11 @@ def _pickup_replay(scene, data):
             meta["peak"] += 4
             row["settling"] = 4
             commands = _mount_path(path, meta, low, units)
-        _hold_probe(state, units, commands, trace, rate=meta["rate"], support=support, mount=mount)
+        workspace = data["context"] and data["floor"] is not None
+        floor_span = _support_span_mm(state, commands, units) if workspace else None
+        _hold_probe(
+            state, units, commands, trace, rate=meta["rate"], support=support, support_span_mm=floor_span, mount=mount
+        )
         points = np.array([[p[0] for p in step] for step in path])
         target = (points - points[0, 0]) * (1000 * units)
         actual = np.array([[pose["xyz"] for pose in step] for step in trace]) * 100
@@ -1861,6 +1889,10 @@ def _pickup_replay(scene, data):
         rot = np.array([[np.array(mathutils.Quaternion(p["quat"]).to_matrix()) for p in step] for step in trace])
         summary = _pickup_metrics(target, actual, ref, rot, meta["first"], meta["peak"])
         row.update(meta, **summary)
+        if workspace:
+            local = [((x - x.mean(0)) * (10 * units), faces) for x, faces in state[:3]]
+            floor_mm = (support - state[0][0].mean(0)[2]) * units * 1000
+            row["floor_clearance"] = _floor_clearance(local, actual, rot, floor_mm)
         if mount is not None:
             ctrl = mount["controls"]
             programmed = np.array([[p[0] for p in step] for step in commands])
@@ -1892,6 +1924,8 @@ def _pickup_replay(scene, data):
                 vertices = state[0][0]
                 center_z = (support - vertices.mean(0)[2]) * units * 1000 - 5
                 span = np.ptp(vertices, axis=0) * units * 1000 * 1.12
+                if floor_span is not None:
+                    span = floor_span
                 row["support_box"] = dict(
                     center_mm=[0, 0, float(center_z)], size_mm=[float(span[0]), float(span[1]), 10.0]
                 )

@@ -304,7 +304,39 @@ def test_pickup_requires_explicit_valid_roles_and_window(tmp_path):
         validate_pickup(p, tmp_path, dict(contract, grasps=[["a", "b", "b"]], windows=[[3, 4, 5]]))
     with pytest.raises(ValueError, match="rate"):
         validate_pickup(p, tmp_path, dict(contract, windows=[[3, 4, 5]]), rate=25)
+    for bad in (np.nan, np.inf, False, "0"):
+        with pytest.raises(ValueError, match="floor"):
+            validate_pickup(p, tmp_path, dict(contract, windows=[[3, 4, 5]]), floor_z=bad)
     assert p.read_bytes() == b"scene"
+
+
+def test_support_covers_swept_motion_and_signed_floor_catches_tunneling():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    names = {"_support_span_mm", "_floor_clearance"}
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    ns = {"np": np}
+    exec(compile(tree, str(f), "exec"), ns)
+    xyz = np.array([[0.02, 0.0, -0.01], [-0.02, 0.0, 0.01]])
+    state = [(xyz, [])] * 3
+    path = [[([0.0, 0.0, 0], None)] * 3, [([1.0, -0.3, 0], None)] * 3]
+    width = ns["_support_span_mm"](state, path, 0.1)
+    assert width[0] > 205 and width[1] > 65
+    p = np.zeros((3, 3, 3))
+    r = np.broadcast_to(np.eye(3), (3, 3, 3, 3)).copy()
+    test = ns["_floor_clearance"]
+    assert test(state, p, r, -1)["clear"]
+    p[1, 0, 2] = -50.0
+    r[2, 1] = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])
+    result = test(state, p, r, -1)
+    assert not result["clear"]
+    assert [a["below"] for a in result["actors"]] == [1, 1, 0]
+    assert [a["step"] for a in result["actors"]] == [1, 2, 0]
 
 
 def test_pickup_retains_failures_despite_matching_peak():
@@ -700,6 +732,10 @@ def test_summary_separates_verified_transfer_from_open_pickup():
     del row["contact_volume"]
     no_backend = _summarize_pickup(r)
     assert not no_backend["blocked"] and not no_backend["transfers"] and not no_backend["seated"]
+    row["floor_clearance"] = dict(clear=False, actors=[dict(min_mm=-71)])
+    assert _summarize_pickup(r)["blocked"]
+    assert "floor" in _summarize_pickup(r)["segments"][0]["result"]
+    del row["floor_clearance"]
     row["passed"] = False
     assert _summarize_pickup(r)["blocked"]
 
