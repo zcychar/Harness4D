@@ -990,6 +990,65 @@ def test_summary_separates_verified_transfer_from_open_pickup():
     assert _summarize_pickup(r)["blocked"]
 
 
+def test_contact_interruptions_keep_peak_failure_and_skip_approach():
+    from harness4d.check import _carry_interruptions
+
+    r = dict(first=4, peak=9, start=12, end=16, roles=["load", "a", "b"], rate=100)
+    near = np.ones((2, 13), bool)
+    near[:, :4] = False
+    near[0, 4:7] = False
+    near[0, 9] = False
+    near[1, 12] = False
+    a, b = _carry_interruptions(r, near)
+    assert a["actor"] == "a" and a["missed"] == 4 and a["episodes"] == 2
+    assert a["first"] == a["longest"]
+    assert a["longest"]["steps"] == [4, 6] and a["longest"]["span_ms"] == 20
+    assert a["at_peak"] == dict(steps=[9, 9], samples=1, span_ms=0, frames=[14.5, 14.5])
+    assert b["at_peak"] is None and b["first"]["frames"] == [16, 16]
+    assert "frames" not in _carry_interruptions(dict(r, synthetic_entry={}), near)[0]["at_peak"]
+    near[:, 4:] = True
+    assert all(z["episodes"] == 0 and z["longest"] is None for z in _carry_interruptions(r, near))
+
+
+@pytest.mark.parametrize("initially_open", [True, False])
+def test_transfer_cannot_mask_loss_of_bilateral_evidence(initially_open):
+    from harness4d.check import _summarize_pickup
+
+    timing = dict(
+        carry_both=9,
+        carry_samples=10,
+        paired_at_peak=True,
+        aperture_moved=True,
+        both_before_lift=initially_open,
+        lead_ms=25,
+    )
+    row = dict(
+        grasp=1,
+        status="evaluated",
+        started_open=initially_open,
+        verified_transport=True,
+        seated_pickup=True if initially_open else None,
+        max_drift_mm=0.7,
+        passed=True,
+        contact_volume=dict(complete=True, clear=True, seating=timing),
+    )
+    record = dict(records=[row], settings=dict(rate=240))
+    result = _summarize_pickup(record)
+    assert result["sustained_transfers"] == 1 and not result["blocked"]
+    assert result["sustained_pickups"] == int(initially_open)
+    assert result["continuity_evaluated"] == 1
+    for hits, peak in [(9, False), (8, True)]:
+        timing.update(carry_both=hits, paired_at_peak=peak)
+        result = _summarize_pickup(record)
+        assert result["transfers"] == 1 and not result["sustained_transfers"] and result["blocked"]
+        assert not result["sustained_pickups"]
+        assert "bilateral contact test failed" in result["segments"][0]["result"]
+    timing.update(carry_both=10, paired_at_peak=None)
+    result = _summarize_pickup(record)
+    assert not result["continuity_evaluated"] and not result["sustained_transfers"]
+    assert result["segments"][0]["sustained_transfer"] is None
+
+
 def test_link_channels_preserve_geometry_and_correct_skew_edge_gap():
     import ast
     import math

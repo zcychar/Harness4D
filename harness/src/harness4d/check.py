@@ -513,8 +513,11 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                 "### Free motion from support",
                 f"- Full environment at {pickup['rate']} Hz. Only the payload is dynamic. "
                 f"Testable segments: {pickup['evaluated']}/{pickup['total']}. "
-                f"Clear transfers: {pickup['transfers']}. Open, seated before lift and transported: "
+                f"Within pose and overlap limits: {pickup['transfers']}. Open, seated before lift and transported: "
                 f"{pickup['seated']}/{pickup['open_trials']} initially separated segments.",
+                f"- Also maintained bilateral proximity at the target height peak and for at least 90% of carrying samples: "
+                f"{pickup.get('sustained_transfers', 0)}/{pickup.get('continuity_evaluated', 0)} measured transfers. "
+                f"Of these, {pickup.get('sustained_pickups', 0)} showed closure before lift.",
                 "- A fixed or pre-closed tool does not demonstrate pickup. Proximity is not force. "
                 "Unknown geometry cannot certify a transfer.",
             ]
@@ -524,6 +527,16 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                     f"Peak drift (mm): {r.get('drift_mm')}. Paired while carrying: {r.get('paired')}. "
                     f"Above-limit samples [hits, total]: {r.get('overlap')}. Worst obstacle: {r.get('obstacle')}."
                 )
+                for side in r.get("interruptions", []):
+                    if not side["missed"]:
+                        continue
+                    event = side["at_peak"] or side["longest"]
+                    lines.append(
+                        f"  {side['actor']} missed the contact test at {side['missed']} carrying samples. "
+                        f"Inspect replay steps {event['steps']} at {pickup['rate']} Hz"
+                        + (f" (scene frames {event['frames']})" if "frames" in event else "")
+                        + (", including the target height peak." if side["at_peak"] else ".")
+                    )
                 fixed = r.get("material_drift") or {}
                 if fixed.get("status") == "tracked":
                     lines.append(
@@ -1458,7 +1471,18 @@ def _summarize_pickup(report):
                 paired=[s["carry_both"], s["carry_samples"]],
                 lead_ms=s["lead_ms"],
                 paired_at_peak=s.get("paired_at_peak"),
+                interruptions=s.get("interruptions", []),
             )
+        # Pose and intersection tests are preserved for comparison. An already closed
+        # mechanism can demonstrate transport, but never an observed pickup.
+        sustained = _paired_carry(s)
+        d["sustained_transfer"] = (
+            bool(d["transfer"] and sustained)
+            if d["transfer"] is not None and sustained is not None and v.get("complete")
+            else None
+        )
+        if d["transfer"] and sustained is False:
+            blocked = True
         if v.get("measured_pairs"):
             culprit = max(v["pairs"], key=lambda t: t["peak_mm3"])
             d["overlap"] = [v["above"], v["samples"]]
@@ -1482,8 +1506,10 @@ def _summarize_pickup(report):
             d["result"] = "penetration during free motion"
         elif not r["passed"]:
             d["result"] = "load missed target"
-        elif d["pickup"] and not _sustained_seat(s):
-            d["result"] = "initial pickup only, check both surfaces during transport"
+        elif sustained is False:
+            d["result"] = "load followed target but bilateral contact test failed during transport"
+        elif d["sustained_transfer"] is None:
+            d["result"] = "bilateral transport evidence unavailable"
         else:
             d["result"] = "pickup verified" if d["pickup"] else "transfer only, no pickup observed"
         # Missing optional host software is not a scene defect that an agent can fix.
@@ -1497,19 +1523,56 @@ def _summarize_pickup(report):
         open_trials=sum(bool(d.get("open_start")) for d in rows),
         seated=sum(bool(d.get("pickup")) for d in rows),
         transfers=sum(bool(d.get("transfer")) for d in rows),
+        continuity_evaluated=sum(d.get("sustained_transfer") is not None for d in rows),
+        sustained_transfers=sum(bool(d.get("sustained_transfer")) for d in rows),
+        sustained_pickups=sum(bool(d.get("sustained_transfer") and d.get("pickup")) for d in rows),
         blocked=blocked,
         segments=rows,
     )
 
 
+def _paired_carry(s):
+    if not s or not s.get("carry_samples") or s.get("paired_at_peak") is None or s.get("carry_both") is None:
+        return None
+    return bool(s["paired_at_peak"] and 10 * s["carry_both"] >= 9 * s["carry_samples"])
+
+
 def _sustained_seat(s):
-    return bool(
-        s
-        and s.get("both_before_lift")
-        and s.get("paired_at_peak")
-        and s.get("carry_samples")
-        and s.get("carry_both", 0) >= 0.9 * s["carry_samples"]
-    )
+    return bool(s and s.get("both_before_lift") and _paired_carry(s))
+
+
+def _carry_interruptions(row, near):
+    """Bounded feedback on per-face failures at sampled instants, without assuming between-sample contact."""
+    first = row["first"]
+    count = near.shape[1] - first
+    labels = row.get("roles", [None, "pad 1", "pad 2"])
+
+    def event(run):
+        if run is None:
+            return None
+        a, b = int(run[0]), int(run[-1])
+        gap = dict(steps=[a, b], samples=b - a + 1, span_ms=1000 * (b - a) / row["rate"])
+        if "start" in row and "end" in row and count > 1 and "synthetic_entry" not in row:
+            dt = (row["end"] - row["start"]) / (count - 1)
+            gap["frames"] = [round(row["start"] + (i - first) * dt, 4) for i in (a, b)]
+        return gap
+
+    sides = []
+    for j, kept in enumerate(near):
+        missing = np.flatnonzero(~kept[first:]) + first
+        runs = np.split(missing, np.flatnonzero(np.diff(missing) != 1) + 1) if missing.size else []
+        peak = next((r for r in runs if r[0] <= row["peak"] <= r[-1]), None)
+        sides.append(
+            dict(
+                actor=labels[j + 1],
+                missed=len(missing),
+                episodes=len(runs),
+                first=event(runs[0]) if runs else None,
+                longest=event(max(runs, key=len, default=None)),
+                at_peak=event(peak),
+            )
+        )
+    return sides
 
 
 def _seat_timing(row, pos, rot, near):
@@ -1545,6 +1608,7 @@ def _seat_timing(row, pos, rot, near):
         carry_both=int(both[start:].sum()),
         carry_samples=len(both) - start,
         paired_at_peak=bool(both[row["peak"]]),
+        interruptions=_carry_interruptions(row, near),
     )
 
 
