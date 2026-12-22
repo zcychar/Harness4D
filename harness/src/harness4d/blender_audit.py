@@ -1941,6 +1941,122 @@ def _pickup_metrics(target, actual, intended_rot, actual_rot, first, peak):
     )
 
 
+def _add_entry(scene, graph, grip, data, meta, state, path, support):
+    """Synthesize a separate start pose, before the unmodified original commands."""
+    if meta["started_open"] or support is None or not data["context"] or data["floor"] is None:
+        raise ValueError("Need an initially closed, supported grasp")
+    group = next(g for g in data["contract"]["groups"] if grip[1] in g)
+    if len(group) != 5 or grip[0] in group or grip[2] not in group:
+        raise ValueError("Expected paired pads, two links and a pivot")
+    scale = 1000 * scene.unit_settings.scale_length
+    scene.frame_set(meta["begin"])
+    parts = {name: _Surface(scene.objects[name], graph) for name in group}
+    body = _Surface(scene.objects[grip[0]], graph)
+    up = _unit(-np.asarray(scene.gravity))
+    _, axis, close, sides, pin = _hinge_model(parts, grip[1:3], up)
+    pivot = parts[pin].center
+    release = 2.0
+    angles = []
+    for name, side in zip(grip[1:3], (-1.0, 1.0), strict=True):
+        arm = parts[name].center - pivot
+        lever = np.cross(axis, arm) @ close * scale
+        if abs(lever) < 10:
+            raise ValueError("Indeterminate contact lever")
+        sign = np.sign(lever) * side
+        lo, hi = 0.0, 0.12
+        for _ in range(15):
+            q = (lo + hi) / 2
+            radial = (_turn(axis, sign * q) - np.eye(3)) @ arm
+            if radial @ close * scale * side < release:
+                lo = q
+            else:
+                hi = q
+        if hi >= 0.11999:
+            raise ValueError("Insufficient opening range")
+        angles.append(float(hi * sign))
+
+    def ease(t):
+        t = max(0.0, min(1.0, t))
+        return t**3 * (10 - 15 * t + 6 * t * t)
+
+    names = meta["roles"]
+    count = meta["rate"] // 2
+    prefix = []
+    gaps = []
+    height = 0.0
+    for step in range(count):
+        t = step / count
+        opening = 1.0 - ease((t - 0.52) / 0.40)
+        turns = {pin: np.eye(3)}
+        for side, angle in zip(sides, angles, strict=True):
+            for name in side:
+                turns[name] = _turn(axis, angle * opening)
+        if step == 0:
+            bottom = min((_apply_pose(_rigid(turns[n], pivot, np.zeros(3)), parts[n].xyz) @ up).min() for n in group)
+            height = max(0.0, max(body.xyz @ up) - bottom + release / scale)
+            if height > 0.5 * body.size:
+                raise ValueError("Unbounded entry height")
+        dz = up * height * (1.0 - ease(t / 0.5))
+        poses = list(path[0])
+        for name, U in turns.items():
+            j = names.index(name)
+            p, r = path[0][j]
+            poses[j] = ((p - pivot) @ U.T + pivot + dz, U @ r)
+            if j in (1, 2) and not step:
+                pts, faces = state[j]
+                posed = (pts - pts.mean(0)) @ poses[j][1].T + poses[j][0]
+                other = _Surface.fragment(posed, slice(None), faces)
+                gaps.append((j, float(_actual_gap(body, other) * scale)))
+        prefix.append(poses)
+    initial = [gap for _, gap in sorted(gaps)]
+    if len(initial) != 2 or not np.isfinite(initial).all() or min(initial) < release - 0.001:
+        raise ValueError("Failed to separate both surfaces")
+
+    # Bake the open world pose before adding rigid bodies. No first-frame reset impulse.
+    sequence = prefix + path
+    for name in group:
+        j = names.index(name)
+        p0, r0 = sequence[0][j]
+        x, f = state[j]
+        state[j] = ((x - x.mean(0)) @ r0.T + p0, f)
+        for row in sequence:
+            p, r = row[j]
+            row[j] = p, r @ r0.T
+    meta.update(
+        initial_gaps_mm=initial,
+        started_open=True,
+        synthetic_entry=dict(
+            samples=count, seconds=count / meta["rate"], height_mm=height * scale, angle_deg=np.rad2deg(angles).tolist()
+        ),
+    )
+    meta["first"] += count
+    meta["peak"] += count
+    return meta, state, sequence, support
+
+
+def _entry_drive(path, meta, groups, plan, units):
+    """Translate the whole mechanism, never the load. Return the pre-braking commands otherwise."""
+    if not plan:
+        return path
+    stop, offset = plan["stop"], plan["offset_mm"]
+    if not meta["first"] < stop < len(path) or not 0 < offset <= 2.0:
+        raise ValueError("Invalid landing correction")
+    names = meta["roles"]
+    group = next(g for g in groups if names[1] in g)
+    if names[0] in group or names[2] not in group:
+        raise ValueError("Invalid drive group")
+    ids = [i for i, n in enumerate(names) if n in group]
+    u = np.clip(1 - (stop - np.arange(len(path))) / (0.18 * meta["rate"]), 0.0, 1.0)
+    weights = u**3 * (10 - 15 * u + 6 * u * u)
+    trial = [list(row) for row in path]
+    for t in np.flatnonzero(weights > 0):
+        for i in ids:
+            p, r = path[t][i]
+            trial[t][i] = p + np.array([0.0, 0.0, offset * weights[t] / (1000 * units)]), r
+    meta["entry_brake"] = plan
+    return trial
+
+
 def _pickup_replay(scene, data):
     contract = data["contract"]
     graph = bpy.context.evaluated_depsgraph_get()
@@ -1949,6 +2065,7 @@ def _pickup_replay(scene, data):
         raise ValueError("Only Z-up scenes supported")
     population = sum(contract["groups"], [])
     route = data.get("mount")
+    entry = route.get("entry") if route else None
     jobs = []
     records = []
     for i, (names, frames) in enumerate(zip(contract["grasps"], contract["windows"], strict=True)):
@@ -1965,6 +2082,8 @@ def _pickup_replay(scene, data):
                 continue
             try:
                 job = _pickup_record(scene, graph, names, span, population, data)
+                if entry is not None:
+                    job = _add_entry(scene, graph, names, data, *job)
             except ValueError as exc:
                 row.update(status="unavailable", reason=str(exc))
             else:
@@ -1990,6 +2109,9 @@ def _pickup_replay(scene, data):
             meta["peak"] += 4
             row["settling"] = 4
             commands = _mount_path(path, meta, low, units)
+            if entry is not None:
+                key = f"{row['grasp']}/{row['interval']}"
+                commands = _entry_drive(path, meta, contract["groups"], entry.get(key), units)
         workspace = data["context"] and data["floor"] is not None
         floor_span = _support_span_mm(state, commands, units) if workspace else None
         _hold_probe(
@@ -2008,6 +2130,10 @@ def _pickup_replay(scene, data):
             local = [((x - x.mean(0)) * (10 * units), faces) for x, faces in state[:3]]
             floor_mm = (support - state[0][0].mean(0)[2]) * units * 1000
             row["floor_clearance"] = _floor_clearance(local, actual, rot, floor_mm)
+            if entry is not None:
+                x = np.asarray(local[0][0], np.float32).astype(float) * 100
+                row["bottom_mm"] = (actual[:, 0, 2] + (rot[:, 0, 2] @ x.T).min(1) - floor_mm).tolist()
+                row["desired_bottom_mm"] = (target[:, 0, 2] + (ref[:, 0, 2] @ x.T).min(1) - floor_mm).tolist()
         if mount is not None:
             ctrl = mount["controls"]
             programmed = np.array([[p[0] for p in step] for step in commands])

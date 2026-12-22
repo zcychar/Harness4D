@@ -1092,7 +1092,8 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     poses = row["poses"]
     names = list(row["roles"])
     parts = row["contact_surfaces"]
-    if not poses or len(parts) != len(names) or len(names) < (3 if "reference_mm" in row else 2):
+    required = 3 if "reference_mm" in row else (1 if "support_box" in row else 2)
+    if not poses or len(parts) != len(names) or len(names) < required:
         raise ValueError("Incomplete replay")
     pos = 100 * np.asarray([[p["xyz"] for p in step] for step in poses], dtype=np.float64)
     q = np.asarray([[p["quat"] for p in step] for step in poses], dtype=np.float64)
@@ -1224,6 +1225,8 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
 
 def _mount_windows(free):
     """Use only a recorded open, closing approach. Never route on pose accuracy."""
+    if free.get("settings", {}).get("approach") is not None:
+        raise ValueError("Synthetic entry cannot establish observed closure")
     contract = free["settings"]["contract"]
     groups = {name: i for i, g in enumerate(contract["groups"]) for name in g}
     result = []
@@ -1467,7 +1470,9 @@ def validate_pickup(
                     row["contact_volume"] = stats
                     if _mount is not None:
                         row["mount_audit"] = _mount_audit(row, contract, overlap_limit_mm3)
-                    if context and stats["complete"] and row["status"] == "evaluated":
+                    if "synthetic_entry" in row:
+                        row["entry_audit"] = _audit_entry(row, contract, overlap_limit_mm3)
+                    elif context and stats["complete"] and row["status"] == "evaluated":
                         floor_ok = row.get("floor_clearance", {}).get("clear", floor_z is None)
                         row["verified_transport"] = bool(row["passed"] and stats["clear"] and floor_ok)
                         if row["started_open"]:
@@ -1481,13 +1486,162 @@ def validate_pickup(
                         row.pop("reference_mm")
         if _mount is not None:
             cfg["mount"] = dict(
-                intervals=_mount["intervals"], finger_mass_kg=0.12, initial_settle=4, calibrated=rate == 240
+                intervals=_mount["intervals"],
+                finger_mass_kg=0.12,
+                initial_settle=4,
+                calibrated=bool(_mount.get("calibration")),
             )
+            if "entry" in _mount:
+                cfg["approach"] = dict(synthetic=True, braking=_mount["entry"])
         cfg["trace"] = trace
         result.update(blend_sha256=digest, settings=cfg, threads=1)
         report.write_text(json.dumps(result, allow_nan=False))
         report.replace(dest)
     return result
+
+
+def _audit_entry(row, contract, limit):
+    """Include the remaining cross-group pairs and every actor against the support."""
+    owners = {name: i for i, group in enumerate(contract["groups"]) for name in group}
+    names = row["roles"]
+    results = [row["contact_volume"], *row["mount_audit"]["links"]]
+    for j in range(3, len(names)):
+        ids = [j] + [b for b in range(j + 1, len(names)) if owners[names[b]] != owners[names[j]]]
+        req = dict(
+            roles=[names[i] for i in ids],
+            poses=[[pose[i] for i in ids] for pose in row["poses"]],
+            contact_surfaces=[row["contact_surfaces"][i] for i in ids],
+            first=row["first"],
+            support_box=row["support_box"],
+        )
+        results.append(_pickup_overlap(req, limit))
+    complete = all(r["complete"] for r in results)
+    hits = set().union(*(r["poses_above"] for r in results))
+    # An intermediate lift may end away from the floor. Only test a declared floor landing.
+    landed = abs(row["desired_bottom_mm"][-1]) <= 0.5
+    end = row["bottom_mm"][-1]
+    clearance = not landed or 0 <= end <= 0.50
+    return dict(
+        synthetic=True,
+        complete=complete,
+        above=len(hits),
+        poses_above=sorted(hits),
+        peak_mm3=max((r["peak_mm3"] or 0.0) for r in results) if complete else None,
+        floor_landing=landed,
+        end_height_mm=end,
+        clear=bool(
+            row["mount_audit"]["controlled"]
+            and row["contact_volume"]["seating"]["open_start"]
+            and complete
+            and not hits
+            and clearance
+        ),
+        other_pairs=[
+            dict(actor=names[i], unmeasurable=r["unmeasurable"], pairs=[p for p in r["pairs"] if p["peak_mm3"] > 0])
+            for i, r in enumerate(results[3:], 3)
+        ],
+    )
+
+
+def _entry_brake(row):
+    """Preserve final time and target. Brake the whole assembly just before the first floor touch."""
+    h = np.asarray(row["bottom_mm"])
+    target = np.asarray(row["desired_bottom_mm"])
+    ref = np.asarray(row["reference_mm"])
+    if abs(target[-1]) > 0.5 or h[-1] >= 0 or max(target) < 10:
+        return None
+    last = int(np.flatnonzero(target >= 3.0)[-1])
+    if len(h) - last > 0.35 * row["rate"] or np.linalg.norm(ref[last, :2] - ref[-1, :2]) > 10:
+        return None
+    stop = last + int(np.argmax(h[last:] < 0.30))
+    if stop <= row["first"]:
+        return None
+    return dict(stop=stop, offset_mm=float(np.clip(0.20 - h[last:].min(), 0.0, 2.0)))
+
+
+def validate_grasp_entry(blend_path, out_dir, free, *, blender_bin=None, timeout=600.0):
+    """Separate, counterfactual test of whether a closed assembly could have picked up the load.
+
+    A half-second approach is added before the recorded segment. Only the two
+    mounted fingers and the payload are active. The other collision actors
+    retain their prescribed motions. This never gives credit for an observed
+    closure. Retain the first attempt when testing a floor correction.
+    """
+    path = Path(blend_path).resolve()
+    root = Path(out_dir).resolve()
+    cfg = free["settings"]
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    checks = _preclosed_windows(free, cfg["contract"], sha)
+    intervals = [[r["grasp"], r["interval"]] for r in checks]
+    if not intervals:
+        return dict(synthetic=True, eligible=0, evaluated=0, controlled=0, segments=[])
+    limit = cfg["overlap_limit_mm3"]
+    if limit is None or not np.isfinite(limit) or limit < 0:
+        raise ValueError("Missing visible volume limit")
+
+    def probe(stage, brake):
+        result = validate_pickup(
+            path,
+            root / stage,
+            cfg["contract"],
+            blender_bin=blender_bin,
+            timeout=timeout,
+            rate=240,
+            floor_z=cfg["floor"],
+            context=True,
+            trace=True,
+            overlap_limit_mm3=limit,
+            _mount=dict(intervals=intervals, entry=brake),
+        )
+        if result["blend_sha256"] != sha:
+            raise RuntimeError("The tested scene changed during approach")
+        for r in result["records"]:
+            if "entry_audit" not in r:
+                continue
+            prev = next(p for p in free["records"] if p["grasp"] == r["grasp"] and p.get("interval") == r["interval"])
+            lead = r["settling"] + r["synthetic_entry"]["samples"]
+            if "reference_mm" in prev and not np.allclose(
+                prev["reference_mm"], r["reference_mm"][lead:], rtol=0, atol=1e-4
+            ):
+                raise ValueError("Target changed between original and synthetic replay")
+        return result
+
+    initial = probe("arrival", {})
+    adjustment = {}
+    for r in initial["records"]:
+        if "entry_audit" not in r:
+            continue
+        change = _entry_brake(r)
+        if change:
+            adjustment[f"{r['grasp']}/{r['interval']}"] = change
+    measured = probe("landing", adjustment) if adjustment else initial
+    rows = []
+    for r in measured["records"]:
+        if "entry_audit" not in r:
+            continue
+        rows.append(
+            dict(
+                grasp=r["grasp"],
+                interval=r["interval"],
+                span=[r["start"], r["end"]],
+                drift_mm=r["max_drift_mm"],
+                angle_deg=r["max_angle_deg"],
+                direct=r["passed"],
+                entry=r["synthetic_entry"],
+                seating=r["contact_volume"]["seating"],
+                result=r["entry_audit"],
+            )
+        )
+    return dict(
+        synthetic=True,
+        blend_sha256=sha,
+        eligible=len(intervals),
+        evaluated=len(rows),
+        controlled=sum(t["result"]["clear"] for t in rows),
+        stage="landing" if adjustment else "arrival",
+        corrections=adjustment,
+        segments=rows,
+    )
 
 
 def _contact_feedback(trace, contract, digest):

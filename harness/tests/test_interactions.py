@@ -993,6 +993,54 @@ def test_preclosed_requires_complete_unmodified_free_replay(tmp_path):
     assert path.read_bytes() == b"test"
 
 
+def test_entry_is_not_accepted_as_observed_closure():
+    from harness4d.check import _entry_brake, _mount_windows
+
+    with pytest.raises(ValueError, match="Synthetic entry"):
+        _mount_windows({"settings": {"approach": {}}})
+    goal = [0.0, 0.0, 0.0, 2.0, 11.0, 8.0, 3.0, 0.1, 0.0]
+    row = dict(
+        bottom_mm=[0.0, 0.0, 0.0, 1.0, 10.0, 6.0, 3.0, 0.05, -0.37],
+        desired_bottom_mm=goal,
+        reference_mm=[[0, 0, g] for g in goal],
+        rate=240,
+        first=3,
+    )
+    assert _entry_brake(row) == dict(stop=7, offset_mm=pytest.approx(0.57))
+    assert _entry_brake(dict(row, bottom_mm=goal)) is None
+    assert _entry_brake(dict(row, desired_bottom_mm=goal[:-1] + [5.0])) is None
+
+
+def test_entry_checks_other_actors_even_with_clear_fingers():
+    pytest.importorskip("scipy")
+    md = pytest.importorskip("manifold3d")
+    from harness4d.check import _audit_entry
+
+    cube = md.Manifold.cube((2, 2, 2), True).to_mesh()
+    mesh = dict(xyz_mm=np.array(cube.vert_properties[:, :3]).tolist(), faces=cube.tri_verts.tolist())
+    pose = dict(xyz=[0.0, 0.0, 0.02], quat=[1, 0, 0, 0])
+    actor = dict(xyz=[0.0, 0.0, 0.0], quat=[1, 0, 0, 0])
+    check = dict(complete=True, peak_mm3=0.0, poses_above=[], seating={"open_start": True})
+    row = dict(
+        roles=["a", "b", "c", "d"],
+        poses=[[pose, pose, pose, actor]],
+        first=0,
+        support_box=dict(size_mm=[20, 20, 2], center_mm=[0, 0, -1]),
+        contact_surfaces=[mesh] * 4,
+        bottom_mm=[0.1],
+        desired_bottom_mm=[0.0],
+        contact_volume=check,
+        mount_audit=dict(links=[check, check], controlled=True),
+    )
+    contract = dict(groups=[["a"], ["b", "c"], ["d"]])
+    result = _audit_entry(row, contract, 1.0)
+    assert result["complete"] and not result["clear"] and result["above"] == 1
+    assert result["peak_mm3"] == pytest.approx(4.0)
+    actor["xyz"][2] = 0.02
+    assert _audit_entry(row, contract, 1.0)["clear"]
+    assert not _audit_entry(dict(row, bottom_mm=[0.51]), contract, 1.0)["clear"]
+
+
 def test_assembly_detour_and_parallel_pad_geometry():
     import ast
     from pathlib import Path
