@@ -364,6 +364,14 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
             )
         else:
             lines.append("- No continuous sweep backend. Sampled results only.")
+        for item in info.get("linked_surfaces", [])[:5]:
+            lines.append(
+                f"- Possible link pair inside one mesh `{item['tool']}` near `{item['target']}`: "
+                f"{item['bilateral_near']}/{item['observed']} near on both sides without surface crossing, "
+                f"{item['crossing']} crossing frames, opening range {item['aperture_range_mm']:.3f} mm. "
+                f"Inspect frames {item['windows'][:3]}. If this is a grip, separate the links and declare their roles. "
+                "This candidate does not count as a verified grasp."
+            )
         pickup = info.get("pickup")
         if pickup:
             lines += [
@@ -840,6 +848,7 @@ def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
         crossings=data["crossings"],
         first_events=data["events"][:3],
         pair_history=_pair_history(data),
+        linked_surfaces=data.get("linked_surfaces", []),
         substeps=data["substeps"],
         start=data["start"],
         paired=sum(row[3] for row in contacts),

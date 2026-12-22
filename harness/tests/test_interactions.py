@@ -595,6 +595,42 @@ def test_seating_needs_closing_before_motion_not_only_an_initial_gap():
     assert not _seat_timing(r, p, rot, near)["both_before_lift"]
 
 
+def test_unlabelled_links_need_unique_pair_and_temporal_evidence():
+    import ast
+    from itertools import combinations
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    p = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(p.read_text())
+    tree.body = [
+        r for r in tree.body if isinstance(r, ast.FunctionDef) and r.name in {"_component_links", "_link_evidence"}
+    ]
+    ns = dict(np=np, combinations=combinations)
+    exec(compile(tree, str(p), "exec"), ns)
+    # Unindexed parts can move inward while both touch a common moving piece.
+    points = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], float)
+    fs = np.array([[0, 1, 2], [1, 2, 3], [0, 4, 5], [0, 5, 1], [4, 5, 6], [5, 6, 7]])
+    faces = np.vstack([fs + j * 8 for j in range(3)])
+    pair = []
+    for sign in (-1, 1):
+        x = points * [1, 1, 9]
+        x[:, 0] += sign * (6 + x[:, 2] * 0.4)
+        pair.append(x)
+    xyz = np.vstack([*pair, points * 3])
+    assert len(ns["_component_links"](xyz, faces)) == 2
+    assert ns["_component_links"](xyz * [1, 0.01, 1], faces) is None
+    target = [[1, 0.4, 0.5, [0.0, 0.0, 0.0]], [2, 0.2, None, [0.0, 0.0, 1.0]], [3, 1.0, 1.0, [0.0, 0.0, 2.0]]]
+    history = dict(tool=dict(valid=True, openings_mm=[10.0, 9.0, 9.0], targets=dict(load=target)))
+    summary = ns["_link_evidence"](history)[0]
+    assert summary["crossing"] == 1 and summary["bilateral_near"] == 2
+    history["tool"]["targets"]["nearby"] = [[i, 0.5, 6.0, p] for i, _, _, p in target]
+    assert len(ns["_link_evidence"](history)) == 1
+    target[2][-1] = target[1][-1]
+    assert not ns["_link_evidence"](history)
+
+
 def test_summary_separates_verified_transfer_from_open_pickup():
     from harness4d.check import _summarize_pickup
 

@@ -1015,6 +1015,19 @@ class _Surface:
         self.mesh = mesh
         self._bvh = None
 
+    @classmethod
+    def fragment(cls, xyz, indices, faces):
+        """A disconnected island with a local index buffer and an independent BVH."""
+        fragment = cls.__new__(cls)
+        fragment.xyz = xyz[indices]
+        fragment.faces = faces
+        fragment.lo = fragment.xyz.min(0)
+        fragment.hi = fragment.xyz.max(0)
+        fragment.center = fragment.xyz.mean(0)
+        fragment.size = float(np.linalg.norm(fragment.hi - fragment.lo))
+        fragment._bvh = None
+        return fragment
+
     @cached_property
     def faces(self):
         self.mesh.calc_loop_triangles()
@@ -1789,6 +1802,130 @@ def _motion_curves(scene):
                 yield c
 
 
+def _component_links(xyz, faces):
+    """Find an unambiguous pair of elongated islands in a larger mesh.
+
+    Only an observation. Parallel trim and other decorative features may also match.
+    """
+    n = len(xyz)
+    if n < 12 or n > 200000 or len(faces) < 8:
+        return None
+    tri = np.asarray(faces, dtype=np.int64)
+    a, b = tri.reshape(-1), np.roll(tri, 1, axis=1).reshape(-1)
+    labels = np.arange(n)
+    while True:
+        u, v = labels[a], labels[b]
+        if np.array_equal(u, v):
+            break
+        np.minimum.at(labels, np.maximum(u, v), np.minimum(u, v))
+        labels = labels[labels]
+    ids, counts = np.unique(labels, return_counts=True)
+    if len(ids) < 3 or len(ids) > 128:
+        return None
+    extent = np.linalg.norm(np.ptp(xyz, axis=0))
+    if extent < 1.0e-9:
+        return None
+    parts = []
+    for island, count in zip(ids, counts, strict=True):
+        if count < 8:
+            continue
+        sel = np.flatnonzero(labels == island)
+        x = xyz[sel]
+        c = x.mean(0)
+        _, s, vt = np.linalg.svd((x - c) / np.sqrt(len(x)), full_matrices=False)
+        # Reject plates and thin parallel strips before matching two long links.
+        if s[0] < 0.08 * extent or s[0] < 1.8 * s[1] or s[2] < 0.25 * s[1] or s[2] < 0.003 * extent:
+            continue
+        parts.append((sel, s, c, vt[0]))
+    matches = []
+    for (a, sa, ca, va), (b, sb, cb, vb) in combinations(parts, 2):
+        dist = np.linalg.norm(cb - ca)
+        # Open jaws are often mirrored, with strongly diverging principal axes.
+        normal = (cb - ca) / max(dist, 1e-12)
+        mirrored = va - 2 * (va @ normal) * normal
+        if (
+            abs(len(a) - len(b)) > 0.15 * max(len(a), len(b))
+            or dist < 0.06 * extent
+            or np.linalg.norm(sa - sb) > 0.07 * max(np.linalg.norm(sa), np.linalg.norm(sb))
+            or max(abs(va @ vb), abs(mirrored @ vb)) < 0.95
+            or max(abs(va @ (cb - ca)), abs(vb @ (cb - ca))) > 0.55 * dist
+        ):
+            continue
+        pieces = []
+        for indices in (a, b):
+            fs = tri[labels[tri[:, 0]] == labels[indices[0]]]
+            pieces.append((indices, np.searchsorted(indices, fs).tolist()))
+        matches.append(pieces)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _observe_links(routers, history, meshes, group, units, frame):
+    for name, (links, count, faces) in routers.items():
+        tool = meshes[name]
+        if len(tool.xyz) != count or tool.faces != faces:
+            history[name]["valid"] = False
+            continue
+        pads = [_Surface.fragment(tool.xyz, *link) for link in links]
+        rec = history[name]
+        rec["openings_mm"].append(float(np.linalg.norm(pads[0].center - pads[1].center) * units * 1000))
+        for target, body in meshes.items():
+            if group[name] == group[target]:
+                continue
+            margin = 0.10 * min(body.size, tool.size)
+            if any(np.any(pad.lo > body.hi + margin) or np.any(pad.hi < body.lo - margin) for pad in pads):
+                continue
+            gaps = [_clearance(body, p)[0] for p in pads]
+            if max(gaps) > margin:
+                continue
+            row = rec["targets"].setdefault(target, [])
+            row.append(
+                [
+                    int(frame),
+                    *[float(g * 1000 * units) if g >= 0 else None for g in gaps],
+                    (body.center * 1000 * units).tolist(),
+                ]
+            )
+
+
+def _link_evidence(history):
+    """Detect co-motion and report gaps for a second pass, never grant a grasp verdict."""
+    result = []
+    for name, rec in history.items():
+        if not rec["valid"] or not rec["openings_mm"]:
+            continue
+        span = float(np.ptp(rec["openings_mm"]))
+        for target, obs in rec["targets"].items():
+            if len(obs) < 3:
+                continue
+            centers = np.array([r[-1] for r in obs])
+            frames = np.asarray([r[0] for r in obs])
+            speed = np.linalg.norm(np.diff(centers, axis=0), axis=1)
+            moves = int(((speed > 0.05) & (np.diff(frames) == 1)).sum())
+            if moves < 2:
+                continue
+            gaps = np.array([[a, b] for _, a, b, _ in obs], dtype=float)
+            joint = np.isfinite(gaps).all(axis=1)
+            near = int(((gaps <= 2.0).all(axis=1) & joint).sum())
+            if not near and joint.all():
+                continue
+            result.append(
+                dict(
+                    tool=name,
+                    target=target,
+                    aperture_range_mm=span,
+                    moving_intervals=moves,
+                    bilateral_near=near,
+                    crossing=int((~joint).sum()),
+                    observed=len(obs),
+                    windows=[
+                        [int(s[0]), int(s[-1])] for s in np.split(frames, 1 + np.flatnonzero(np.diff(frames) > 1))
+                    ],
+                    minimum_mm=[float(np.nanmin(a)) if np.isfinite(a).any() else None for a in gaps.T],
+                )
+            )
+    return result
+
+
 def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
     groups = contract["groups"]
     grips = contract.get("grasps", [])
@@ -1827,6 +1964,8 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
     prev = {}
     ccd = _SweepBuffer(out_dir, group, pairs) if sweep else None
     pending = [[] for _ in grips]
+    routers, history = {}, {}
+    declared = {n for g in grips for n in g}
     for j in range((end - start) * substeps + 1):
         t = start + j / substeps
         meshes = surfaces(t)
@@ -1835,6 +1974,16 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
             ccd.add(j, meshes, hits)
         if hits:
             events.append([j, hits])
+        if j == 0:
+            for n, obj in meshes.items():
+                if n in declared:
+                    continue
+                parts = _component_links(obj.xyz, obj.faces)
+                if parts is not None:
+                    routers[n] = (parts, len(obj.xyz), obj.faces)
+                    history[n] = dict(valid=True, openings_mm=[], targets={})
+        if routers and j % substeps == 0:
+            _observe_links(routers, history, meshes, group, units, start + j // substeps)
         if j % substeps or not grips:
             continue
         f = start + j // substeps
@@ -1921,6 +2070,7 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
         crossings=len(events),
         topology_changes=ccd.unknown if ccd else [],
         events=events,
+        linked_surfaces=_link_evidence(history),
         windows=pending,
         contacts=gaps,
         probes=tests,
