@@ -244,3 +244,52 @@ def test_opening_precedes_retraction():
             assert opened == 1
         if blend < 1:
             assert raised == 1
+
+
+def test_pickup_requires_explicit_valid_roles_and_window(tmp_path):
+    from harness4d.check import validate_pickup
+
+    p = tmp_path / "p.blend"
+    p.write_bytes(b"scene")
+    contract = dict(groups=[["a"], ["b", "c"]], grasps=[["a", "b", "c"]])
+    with pytest.raises(ValueError, match="windows"):
+        validate_pickup(p, tmp_path, contract)
+    with pytest.raises(ValueError, match="Invalid"):
+        validate_pickup(p, tmp_path, dict(contract, windows=[[2, 1]]))
+    with pytest.raises(ValueError, match="independent"):
+        validate_pickup(p, tmp_path, dict(contract, grasps=[["a", "b", "b"]], windows=[[3, 4, 5]]))
+    with pytest.raises(ValueError, match="rate"):
+        validate_pickup(p, tmp_path, dict(contract, windows=[[3, 4, 5]]), rate=25)
+    assert p.read_bytes() == b"scene"
+
+
+def test_pickup_retains_failures_despite_matching_peak():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_pickup_metrics"]
+    ns = {"np": np}
+    exec(compile(tree, str(f), "exec"), ns)
+    fn = ns["_pickup_metrics"]
+    x = np.zeros((4, 3, 3))
+    x[2, 0, 2] = 30
+    y = x.copy()
+    q = np.broadcast_to(np.eye(3), (4, 3, 3, 3))
+    assert fn(x, y, q, q, 1, 2)["passed"]
+    y[3, 0, 0] = 2.01
+    result = fn(x, y, q, q, 1, 2)
+    assert result["on_time"] and not result["passed"]
+    y[3, 0, 0] = 0
+    y[0, 1, 1] = 0.02
+    assert fn(x, y, q, q, 1, 2)["status"] == "driver_mismatch"
+    r = q.copy()
+    r[1, 0] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+    assert not fn(x, x, q, r, 1, 2)["passed"]
+    y = x.copy()
+    y[2, 0, 2] = 0
+    y[3, 0, 2] = 30
+    assert not fn(x, y, q, q, 1, 2)["on_time"]

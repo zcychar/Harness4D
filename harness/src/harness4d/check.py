@@ -721,7 +721,7 @@ def run_interaction_pass(
             paths.blender_bin,
             "--background",
             "--threads",
-            "2",
+            "1",
             "--factory-startup",
             "--disable-autoexec",
             "--python-exit-code",
@@ -741,6 +741,8 @@ def run_interaction_pass(
         if p.returncode or not raw.is_file():
             raise RuntimeError(f"Interaction replay failed ({p.returncode}): {p.stderr[-1500:]} {p.stdout[-350:]}")
         result = json.loads(raw.read_text())
+        result["physics_threads"] = 1
+        result["grasp_roles"] = contract.get("grasps", [])
         if sweep:
             result["swept"] = _swept_audit(scratch, result)
         if propose:
@@ -842,7 +844,7 @@ def propose_articulated_grip(
                 exe,
                 "--background",
                 "--threads",
-                "2",
+                "1",
                 "--factory-startup",
                 "--disable-autoexec",
                 "--python-exit-code",
@@ -876,6 +878,86 @@ def propose_articulated_grip(
     return dict(
         before=summarize_interactions(original), route=json.loads((root / "route.json").read_text()), after=verified
     )
+
+
+def validate_pickup(
+    blend_path: str | Path,
+    out_dir: str | Path,
+    contract: dict[str, Any],
+    *,
+    rate: int = 48,
+    floor_z: float | None = None,
+    context: bool = False,
+    trace: bool = False,
+    blender_bin: str | None = None,
+    timeout: float = 600.0,
+) -> dict[str, Any]:
+    """Replay each supported grasp from before contact on a free payload.
+
+    Explicitly supply the original physical groups, grasps and windows. Positions use
+    vertex means. The active body is a 60 g test mass under gravity; both pads are
+    kinematic. With context=True all other declared meshes follow their original
+    tracks as collision obstacles. Otherwise a small level support proxy is fitted
+    under the initial position. floor_z is an optional known height in scene units.
+    Unobservable starts, changing topology and insufficient lift are reported separately.
+    The 48 or 240 Hz replay must sample the original frame times exactly.
+    """
+    groups = contract.get("groups", [])
+    names = sum(groups, [])
+    if not names or len(names) != len(set(names)) or not all(groups):
+        raise ValueError("Expected nonempty disjoint groups")
+    grasps = contract.get("grasps", [])
+    windows = contract.get("windows", [])
+    if not grasps or len(grasps) != len(windows):
+        raise ValueError("Expected explicit grasp windows")
+    owners = {n: i for i, g in enumerate(groups) for n in g}
+    for (body, a, b), w in zip(grasps, windows, strict=True):
+        if len({body, a, b}) != 3 or not {body, a, b}.issubset(owners) or owners[body] in (owners[a], owners[b]):
+            raise ValueError("Expected independent payload and two contact faces")
+        if any(type(f) is not int for f in w) or w != sorted(set(w)):
+            raise ValueError("Invalid grasp windows")
+    if type(rate) is not int or rate not in (48, 240):
+        raise ValueError("Use a supported replay rate")
+    root = Path(out_dir).resolve()
+    path = Path(blend_path).resolve()
+    dest = root / "pickup.json"
+    if path == dest.resolve():
+        raise ValueError("Output cannot alias the input")
+    root.mkdir(exist_ok=True, parents=True)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    cfg = dict(contract=contract, rate=rate, floor=floor_z, context=context, trace=trace)
+    exe = resolve_runtime_paths(blender_bin).blender_bin
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        work = Path(temp)
+        request = work / "request.json"
+        request.write_text(json.dumps(cfg, allow_nan=False))
+        cmd = [
+            exe,
+            "--background",
+            "--threads",
+            "1",
+            "--factory-startup",
+            "--disable-autoexec",
+            "--python-exit-code",
+            "2",
+            str(path),
+            "--python",
+            str(Path(__file__).with_name("blender_audit.py")),
+            "--",
+            "--pickup-request",
+            str(request),
+        ]
+        proc = subprocess.run(cmd, env=build_headless_blender_env(exe), timeout=timeout, capture_output=True, text=True)
+        if proc.returncode:
+            raise RuntimeError(f"Pickup validation failed: {proc.stderr[-800:]} {proc.stdout[-1200:]}")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise RuntimeError("Parent changed during pickup validation")
+        report = work / "pickup.json"
+        result = json.loads(report.read_text())
+        result.update(blend_sha256=digest, settings=cfg, threads=1)
+        report.write_text(json.dumps(result, allow_nan=False))
+        report.replace(dest)
+    return result
 
 
 def prepare_contact_geometry(
@@ -924,6 +1006,8 @@ def prepare_contact_geometry(
             raise ValueError("Stale approach observations")
         windows = approach_from["windows"]
         grips = contract.get("grasps", [])
+        if "grasp_roles" in approach_from and approach_from["grasp_roles"] != grips:
+            raise ValueError("Grasp roles differ from audit")
         if not grips or len(grips) != len(windows) or contract.get("windows") != windows:
             raise ValueError("Expected audited grasp windows")
         groups = {n: i for i, g in enumerate(contract["groups"]) for n in g}

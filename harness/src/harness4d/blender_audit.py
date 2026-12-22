@@ -1486,17 +1486,17 @@ def _run_probes(snapshots, grips, windows, scene, graph, units):
     return tests
 
 
-def _hold_probe(snapshot, units, sequence=None, trace=None):
-    """Isolated gravity test, no driver on the payload, no ground or stabilizer."""
+def _hold_probe(snapshot, units, sequence=None, trace=None, *, rate=48, support=None):
+    """Isolated gravity test, no payload driver, optional explicit initial support, no stabilizer."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
-    scene.render.fps = 48
+    scene.render.fps = rate
     bpy.ops.rigidbody.world_add()
     world = scene.rigidbody_world
     if sequence is not None and len(sequence) > world.point_cache.frame_end:
         scene.frame_end = len(sequence)
         world.point_cache.frame_end = len(sequence)
-    world.substeps_per_frame = 20
+    world.substeps_per_frame = 960 // rate
     world.solver_iterations = 40
     world.use_split_impulse = True
     scale = 10 * units
@@ -1538,6 +1538,20 @@ def _hold_probe(snapshot, units, sequence=None, trace=None):
             obj.location = (center - origin) * scale
             obj.rotation_quaternion = (1, 0, 0, 0)
         actors.append(obj)
+    if support is not None:
+        pos = (np.array([origin[0], origin[1], support]) - origin) * scale
+        pos[2] -= 0.05
+        bpy.ops.mesh.primitive_cube_add(size=1, location=pos)
+        slab = bpy.context.object
+        span = np.ptp(snapshot[0][0], axis=0) * scale * 1.12
+        slab.dimensions = (span[0], span[1], 0.1)
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        bpy.ops.rigidbody.object_add()
+        slab.rigid_body.type = "PASSIVE"
+        slab.rigid_body.collision_shape = "BOX"
+        slab.rigid_body.friction = 0.8
+        slab.rigid_body.use_margin = True
+        slab.rigid_body.collision_margin = 0.0015
     positions = []
     steps = 12 if sequence is None else len(sequence) - 1
     for frame in range(1, steps + 2):
@@ -1553,8 +1567,164 @@ def _hold_probe(snapshot, units, sequence=None, trace=None):
     reference = positions[0] if sequence is None else np.array([(p[0][0] - origin) * scale for p in sequence])
     drift = np.linalg.norm(np.array(positions) - reference, axis=1) * 100
     return dict(
-        duration_s=steps / 48, max_drift_mm=float(max(drift)), held=bool(max(drift) <= 2), engine=bpy.app.version_string
+        duration_s=steps / rate,
+        max_drift_mm=float(max(drift)),
+        held=bool(max(drift) <= 2),
+        engine=bpy.app.version_string,
     )
+
+
+def _initial_support(scene, graph, body, names, others, units, floor):
+    """Find a surface below the centre line, close to the object's lower extent."""
+    eps = 0.001 / units
+    low = body.lo[2]
+    origin = body.center.copy()
+    origin[2] = low + 2 * eps
+    options = []
+    for name in others:
+        if name in names:
+            continue
+        surface = _Surface(scene.objects[name], graph)
+        point, normal, _, _ = surface.tree().ray_cast(origin, (0, 0, -1), 3.01 * eps)
+        if point is not None and abs(point.z - low) <= eps and abs(normal.z) > 0.95:
+            options.append((abs(low - point.z), name, point.z))
+    if options:
+        _, name, height = min(options)
+        return name, float(height)
+    if floor is not None and abs(floor - low) <= eps:
+        return None, float(floor)
+    raise ValueError("Missing initial support")
+
+
+def _pickup_record(scene, graph, grip, span, population, data):
+    units = scene.unit_settings.scale_length
+    rate = data["rate"]
+    fps = scene.render.fps / scene.render.fps_base
+    div = round(rate / fps)
+    if div < 1 or abs(div * fps - rate) > 1.0e-5:
+        raise ValueError("Replay frequency must be a multiple of native frame rate")
+    start, end = int(span[0]), int(span[-1])
+    begin = max(scene.frame_start, start - round(0.37 * fps))
+    if start - begin < 3 or len(span) < 3:
+        raise ValueError("Insufficient pre-contact or carry frames")
+    scene.frame_set(begin)
+    names = list(grip)
+    if data["context"]:
+        names.extend(n for n in population if n not in grip)
+    actors = [scene.objects[n] for n in names]
+    parts = [_Surface(obj, graph) for obj in actors]
+    support, plane = _initial_support(scene, graph, parts[0], grip, population, units, data["floor"])
+    gaps = [_clearance(parts[0], pad)[0] for pad in parts[1:3]]
+    centers = np.array([p.center for p in parts])
+    initial = np.array([np.linalg.inv(np.array(o.matrix_world)) for o in actors])
+    state = [p.snapshot() for p in parts]
+    snapshots = []
+    first = (start - begin) * div
+    worst = 0.0
+    for j in range((end - begin) * div + 1):
+        scene.frame_set(begin + j // div, subframe=(j % div) / div)
+        transforms = np.array([np.array(obj.matrix_world) for obj in actors]) @ initial
+        rots = transforms[:, :3, :3]
+        if not np.allclose(rots.swapaxes(1, 2) @ rots, np.eye(3), atol=0.0003) or np.min(np.linalg.det(rots)) < 0:
+            raise ValueError("Nonrigid transform")
+        positions = (rots @ centers[:, :, None])[:, :, 0] + transforms[:, :3, 3]
+        for i, obj in enumerate(actors):
+            current = _Surface(obj, graph)
+            xyz, faces = state[i]
+            if xyz.shape != current.xyz.shape or current.faces != faces:
+                raise ValueError("Changing topology")
+            delta = _apply_pose(transforms[i], xyz) - current.xyz
+            worst = max(worst, float(np.max(np.linalg.norm(delta, axis=1))) * units * 1000)
+        snapshots.append(list(zip(positions, rots, strict=True)))
+    if worst > 0.05:
+        raise ValueError("Geometry is not rigid")
+    target = np.array([step[0][0] for step in snapshots])
+    lift = (target[:, 2] - target[0, 2]) * (1000 * units)
+    # The last native frame interval may already interpolate the lift. Check up to its left boundary.
+    if np.max(np.abs(lift[: first - div + 1])) > 2 or np.max(lift) < 10:
+        raise ValueError("No supported pickup with at least 10 mm lift")
+    proxy = not data["context"] or support is None
+    meta = dict(
+        begin=begin,
+        start=start,
+        end=end,
+        rate=rate,
+        roles=names,
+        initial_support=support,
+        support_proxy=proxy,
+        initial_height=float(plane),
+        initial_gaps_mm=[float(g * units * 1000) if g >= 0 else None for g in gaps],
+        started_open=bool(min(gaps) * units * 1000 > 0.30),
+        max_shape_error_mm=worst,
+        peak_target_mm=float(lift.max()),
+        first=first,
+        peak=int(np.argmax(lift)),
+    )
+    return meta, state, snapshots, plane if proxy else None
+
+
+def _pickup_metrics(target, actual, intended_rot, actual_rot, first, peak):
+    shift = np.linalg.norm(actual - target, axis=2)
+    cos = (np.einsum("ijkl,ijkl->ij", intended_rot, actual_rot) - 1) * 0.5
+    angle = np.rad2deg(np.arccos(np.clip(cos, -1, 1)))
+    drift = float(shift[first:, 0].max())
+    turn = float(angle[first:, 0].max())
+    expected = float(target[peak, 0, 2])
+    achieved = float(actual[peak, 0, 2])
+    jaw = float(shift[:, 1:].max())
+    rotation = float(angle[:, 1:].max())
+    executed = jaw <= 0.01 and rotation <= 0.1
+    lifted = expected >= 10 and abs(achieved - expected) <= 0.2 * expected
+    return dict(
+        driver_error_mm=jaw,
+        driver_error_deg=rotation,
+        status="evaluated" if executed else "driver_mismatch",
+        peak_actual_mm=achieved,
+        on_time=lifted and executed,
+        max_drift_mm=drift,
+        max_angle_deg=turn,
+        full_drift_mm=float(shift[:, 0].max()),
+        passed=lifted and executed and drift <= 2 and turn <= 6,
+    )
+
+
+def _pickup_replay(scene, data):
+    contract = data["contract"]
+    graph = bpy.context.evaluated_depsgraph_get()
+    units = scene.unit_settings.scale_length
+    if not np.allclose(_unit(-np.array(scene.gravity)), [0, 0, 1], atol=1.0e-4):
+        raise ValueError("Only Z-up scenes supported")
+    population = sum(contract["groups"], [])
+    jobs = []
+    records = []
+    for i, (names, frames) in enumerate(zip(contract["grasps"], contract["windows"], strict=True)):
+        if not frames:
+            records.append(dict(grasp=i, status="unobserved"))
+            continue
+        if min(frames) < scene.frame_start or max(frames) > scene.frame_end:
+            raise ValueError("Contact window outside the scene")
+        for j, span in enumerate(np.split(frames, np.flatnonzero(np.diff(frames) != 1) + 1)):
+            row = dict(grasp=i, interval=j, start=int(span[0]), end=int(span[-1]))
+            records.append(row)
+            try:
+                job = _pickup_record(scene, graph, names, span, population, data)
+            except ValueError as exc:
+                row.update(status="unavailable", reason=str(exc))
+            else:
+                jobs.append((row, job))
+    for row, (meta, state, path, support) in jobs:
+        trace = []
+        _hold_probe(state, units, path, trace, rate=meta["rate"], support=support)
+        points = np.array([[p[0] for p in step] for step in path])
+        target = (points - points[0, 0]) * (1000 * units)
+        actual = np.array([[pose["xyz"] for pose in step] for step in trace]) * 100
+        ref = np.array([[p[1] for p in step] for step in path])
+        rot = np.array([[np.array(mathutils.Quaternion(p["quat"]).to_matrix()) for p in step] for step in trace])
+        summary = _pickup_metrics(target, actual, ref, rot, meta["first"], meta["peak"])
+        row.update(meta, **summary)
+        if data["trace"]:
+            row.update(poses=trace, reference_mm=target[:, 0].tolist())
+    return dict(records=records, engine=bpy.app.version_string, context=data["context"], units=units)
 
 
 def _key_pad_offsets(scene, corrections):
@@ -2563,7 +2733,11 @@ def _grip_phase(request, phase):
 if __name__ == "__main__":
     cli = _parse_cli_args()
     request = cli.get("interaction-request")
-    if cli.get("geometry-request"):
+    if cli.get("pickup-request"):
+        path = Path(cli["pickup-request"])
+        result = _pickup_replay(bpy.context.scene, json.loads(path.read_text()))
+        (path.parent / "pickup.json").write_text(json.dumps(result, allow_nan=False))
+    elif cli.get("geometry-request"):
         _prepare_geometry(Path(cli["geometry-request"]))
     elif cli.get("grip-request"):
         _grip_phase(Path(cli["grip-request"]), cli.get("phase"))
