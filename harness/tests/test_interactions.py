@@ -154,3 +154,47 @@ def test_layout_requires_a_matching_parent(tmp_path):
     )
     with pytest.raises(ValueError, match="outside"):
         prepare_contact_geometry(path, destination, groups, layout_from=audit)
+
+
+def test_annular_geometry_and_stress_gate():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    path = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(path.read_text())
+    include = {"_ridge_profile", "_recess_rings", "_recess_points", "_contact_arc", "_choose_rim"}
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in include]
+    ns = {"np": np}
+    exec(compile(tree, str(path), "exec"), ns)
+
+    def cloud(profile):
+        return np.array(
+            [
+                [r * np.cos(t), r * np.sin(t), z]
+                for r, z in profile
+                for t in np.linspace(0, 2 * np.pi, 32, endpoint=False)
+            ]
+        )
+
+    up = np.array([0.0, 0.0, 1.0])
+    x = cloud([(20.0, 0.0), (20.0, 2.0), (15.0, 78.0), (14.0, 80.0), (13.0, 80.0), (12.0, 78.0), (12.0, 77.0)])
+    data = ns["_ridge_profile"](x, up)
+    assert data is not None
+    y = ns["_recess_points"](data, x, 5)
+    assert np.isclose(max(y[:, 2]), 80) and np.isclose(min(y[:, 2]), 0)
+    assert np.isclose(np.ptp(y[-64:, 2]), 1)
+    assert ns["_ridge_profile"](cloud([(20.0, 0.0), (20.0, 80.0)]), up) is None
+    points, tri = ns["_contact_arc"](11, 14, 0, 12, 6, 6)
+    assert np.linalg.det(points[np.array(tri)]).sum() > 0
+    from collections import Counter
+
+    edges = Counter(tuple(sorted((a, b))) for face in tri for a, b in zip(face, face[1:] + face[:1], strict=True))
+    assert set(edges.values()) == {2}
+    ok = dict(ok=True, mm=0.3, deg=1.0)
+    bad = dict(ok=False, mm=4.0, deg=9.0)
+    option = dict(screen=ok, transfer=ok, narrower=bad, wider=bad, volume_change=0.02)
+    assert ns["_choose_rim"]([option]) is None
+    passes = dict(option, narrower=ok)
+    assert ns["_choose_rim"]([option, passes]) is passes

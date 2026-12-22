@@ -808,6 +808,7 @@ def propose_articulated_grip(
     *,
     blender_bin: str | None = None,
     substeps: int = 8,
+    fit_rim: bool = False,
     timeout: float = 600.0,
 ) -> dict[str, Any]:
     """Generate an opt-in link correction and verify the saved copy on the parent's windows.
@@ -815,6 +816,9 @@ def propose_articulated_grip(
     The contract needs disjoint physical groups and declared (payload, pad, pad) triples.
     Each gripper needs at least one additional pin/bridge component. Never promote a
     candidate just because the screening lift worked: inspect the independent report.
+    With fit_rim=True the actuator must be rigidly installed on the payload. This proposes
+    an alternative *visible* recess and pads for eligible existing annular features.
+    Treat that unmeasured geometry as a hypothesis and review its silhouette.
     """
     path = Path(blend_path).resolve()
     root = Path(out_dir).resolve()
@@ -833,7 +837,7 @@ def propose_articulated_grip(
         request = work / "contract.json"
         request.write_text(json.dumps(contract, allow_nan=False))
         # Bullet destroys the scene in its own process. Reload the untouched input to bake links.
-        for phase in ("screen", "bake"):
+        for phase in ("rim_screen", "rim_bake") if fit_rim else ("screen", "bake"):
             cmd = [
                 exe,
                 "--background",

@@ -21,7 +21,7 @@ import json
 import math
 import sys
 from functools import cached_property
-from itertools import combinations
+from itertools import combinations, product
 from pathlib import Path
 
 import bmesh
@@ -2009,18 +2009,387 @@ def _prepare_geometry(request):
         bpy.ops.wm.save_as_mainfile(filepath=str(dest), compress=True, copy=True)
 
 
+def _ridge_profile(x, vec):
+    """Detect a supported annular profile on the approached end. Lengths in mm."""
+    center = x.mean(0)
+    v = x - center
+    eig, U = np.linalg.eigh(v.T @ v)
+    if eig[1] - eig[0] < eig[2] - eig[1]:
+        up = U[:, 2]
+        similar = eig[:2]
+    else:
+        up = U[:, 0]
+        similar = eig[1:]
+    if similar[1] > 1.01 * similar[0]:
+        return
+    if up @ vec < 0:
+        up = -up
+    if up @ vec < 0.45 * np.linalg.norm(vec):
+        return
+    z = v @ up
+    r = np.linalg.norm(v - z[:, None] * up, axis=1)
+    radius = r.max()
+    height = np.ptp(z)
+    top = z.max()
+    rings, counts = np.unique(np.round(np.stack([r, z], axis=1), 3), return_counts=True, axis=0)
+    zone = rings[(counts > 7) & (rings[:, 1] > top - 0.15 * height) & (rings[:, 0] > 0.45 * radius)]
+    if len(zone) < 4:
+        return
+    ri = zone[0, 0]
+    cap = zone[zone[:, 0] == ri, 1].max()
+    ordered = zone[(zone[:, 1] >= cap - 0.005)]
+    if len(ordered) < 3 or cap > top - 0.1 or top - cap > height * 0.08:
+        return
+    peak = ordered[ordered[:, 1] > top - 0.005]
+    if not len(peak):
+        return None
+    ro = ordered[-1, 0]
+    r0 = peak[0, 0]
+    r1 = peak[-1, 0]
+    if r0 < ri or r1 > ro or ro - ri > 0.2 * radius:
+        return
+    if len(peak) == 1:
+        middle = ordered[(ordered[:, 0] > r0) & (ordered[:, 1] > cap + 0.005)]
+        if len(middle):
+            r1 = middle[0, 0]
+        else:
+            r1 = ro
+            next_r = zone[(zone[:, 0] > ro) & (zone[:, 1] < cap + 0.005)]
+            if not len(next_r):
+                return
+            ro = next_r[0, 0]
+    if not (ri < r0 < r1 <= ro):
+        return
+    # Check full circumferential coverage
+    for ring in [ri, r0, r1, ro]:
+        q = (np.abs(r - ring) < 0.002) & (z > cap - 0.08 * height)
+        if q.sum() < 12 or np.linalg.norm((v - z[:, None] * up)[q].mean(0)) > 0.005 * radius:
+            return
+    return dict(center=center, axis=up, r=r, z=z, ri=ri, ro=ro, r0=r0, r1=r1, top=top, cap=cap, height=height)
+
+
+def _recess_rings(profile, h, straight=1.0):
+    ri, ro, r0, r1, cap, top = (profile[k] for k in ("ri", "ro", "r0", "r1", "cap", "top"))
+    z = profile["z"].copy()
+    r = profile["r"].copy()
+    new_cap = top - h
+    delta = cap - new_cap
+    # Maintain cap thickness and keep original overall height.
+    core = ((r < r0 - 0.002) | ((r < r1 - 0.002) & (z < cap - 0.002))) & (z > cap - 0.10 * profile["height"])
+    z[core] -= delta
+    inner = (abs(r - r0) < 0.002) & (abs(z - top) < 0.002) & ~core
+    outer = (abs(r - r1) < 0.002) & (z > cap - 0.005) & ~core
+    foot = (abs(r - ro) < 0.002) & (z > cap - 0.1 * profile["height"]) & ~outer & ~core
+    if not all(np.any(q) for q in (core, inner, outer, foot)):
+        return None
+    z[foot] = new_cap
+    z[outer] = top
+    r[inner] = r0 + (ri - r0) * straight
+    r[outer] = r1 + (ro - r1) * straight
+    return r, z
+
+
+def _recess_points(profile, x, h, straight=1.0):
+    rings = _recess_rings(profile, h, straight)
+    if rings is None:
+        return None
+    r, z = rings
+    up = profile["axis"]
+    old = profile["r"]
+    v = x - profile["center"] - profile["z"][:, None] * up
+    return profile["center"] + v * (r / np.maximum(1e-9, old))[:, None] + z[:, None] * up
+
+
+def _contact_arc(a, b, low, high, width, n):
+    v = []
+    tri = []
+
+    def quad(i, j, k, end_index):
+        tri.extend([(i, j, k), (k, end_index, i)])
+
+    for i, t in enumerate(np.linspace(-width, width, n + 1)):
+        p = 4 * i
+        for r, z in ((a, low), (b, low), (b, high), (a, high)):
+            v.append((np.sqrt(r * r - t * t), t, z))
+        if i == 0:
+            quad(0, 1, 2, 3)
+        if i == n:
+            quad(p + 3, p + 2, p + 1, p)
+        if i:
+            for j in range(4):
+                k = (j + 1) % 4
+                quad(p - 4 + j, p + j, p + k, p - 4 + k)
+    return np.array(v), tri
+
+
+def _layout_mount(profile, parts, roles, scale):
+    origin = profile["center"]
+    z = profile["axis"]
+    mid = (parts[roles[0]].center + parts[roles[1]].center) * scale / 2 - origin
+    radial = mid - z * (z @ mid)
+    if np.linalg.norm(radial) < 0.15 * profile["ri"]:
+        w = parts[roles[1]].center - parts[roles[0]].center
+        radial = w - z * (z @ w)
+    er = _unit(radial)
+    et = np.cross(z, er)
+    basis = np.stack([er, et, z], axis=1)
+    pair = sorted(roles, key=lambda n: parts[n].center @ er)
+    pin = _hinge_model(parts, pair, z)[-1]
+    arms = [k for k in parts if k != pin and k not in pair]
+    if len(arms) != 2:
+        return
+    ref = parts[pin].center * scale
+    ends = {}
+    for n in arms:
+        x = parts[n].xyz * scale
+        h = x @ z
+        ends[n] = x[h <= h.min() + 0.04 * profile["height"]].mean(0)
+    arms.sort(key=lambda n: ends[n] @ er)
+    target = origin + er * (profile["ri"] + profile["ro"]) * 0.5
+    offset = target - (ends[arms[0]] + ends[arms[1]]) / 2
+    low = min(((parts[n].xyz * scale - origin) @ z).min() for n in arms)
+    offset += z * (max(0, profile["top"] + 0.25 - low) - offset @ z)
+    if np.linalg.norm(offset) > 0.4 * profile["height"]:
+        return
+    shifts = {pin: _rigid(np.eye(3), ref / scale, offset / scale)}
+    angles = []
+    for n, goal in zip(arms, [profile["ri"] - 4, profile["ro"] + 4]):
+        reach = max(1.0, (ref - ends[n]) @ z)
+        ang = np.clip(np.arcsin(np.clip(((ends[n] + offset - origin) @ er - goal) / reach, -1.0, 1.0)), -0.16, 0.16)
+        shifts[n] = _rigid(_turn(et, ang), ref / scale, offset / scale)
+        angles.append(float(np.rad2deg(ang)))
+    return basis, pair, arms, shifts, angles
+
+
+def _contact_insert(profile, x, faces, layout, parts, scale, h, width, gap, n):
+    basis, pair, arms, shifts, angles = layout
+    origin = profile["center"]
+    height = profile["height"]
+    if profile["ri"] <= width + 8 + gap:
+        return "insufficient clearance"
+    revised = _recess_points(profile, x * scale, h)
+    if revised is None:
+        return "incomplete profile"
+    revised = revised / scale
+
+    def tree(v, f):
+        return BVHTree.FromPolygons(v.tolist(), f, all_triangles=True)
+
+    bvh = tree(revised, faces)
+    linked = {}
+    for a, T in shifts.items():
+        link = tree(_apply_pose(T, parts[a].xyz), parts[a].faces)
+        if link.overlap(bvh):
+            return "body-link"
+        linked[a] = link
+    state = [(revised, faces)]
+    for i, (a, b) in enumerate(
+        [(profile["ri"] - gap - 8, profile["ri"] - gap), (profile["ro"] + gap, profile["ro"] + gap + 8)]
+    ):
+        pad, tri = _contact_arc(a, b, profile["top"] - h + 0.36, profile["top"] + min(height * 0.087, 12.0), width, n)
+        pts = (pad @ basis.T + origin) / scale
+        tb = tree(pts, tri)
+        if tb.overlap(bvh):
+            return "body-pad"
+        if not linked[arms[i]].overlap(tb):
+            return "detached-" + str(i)
+        state.append((pts, tri))
+    return state
+
+
+def _rim_state(scene, names, group, anchor):
+    # Only a rigidly installed pair is supported. The graph is detached in the free-body test.
+    scene.frame_set(anchor)
+    graph = bpy.context.evaluated_depsgraph_get()
+    obj = scene.objects[names[0]]
+    if obj.modifiers or obj.data.shape_keys or obj.data.animation_data or len(group) != 5:
+        return None
+    if any(
+        scene.objects[n].parent != obj or scene.objects[n].animation_data or scene.objects[n].constraints for n in group
+    ):
+        return None
+    if any(
+        len(scene.objects[n].data.materials) > 1
+        or scene.objects[n].data.shape_keys
+        or any(m.type not in {"BEVEL", "WEIGHTED_NORMAL"} for m in scene.objects[n].modifiers)
+        for n in names[1:]
+    ):
+        return None
+    parts = {n: _Surface(scene.objects[n], graph) for n in group}
+    body = _Surface(obj, graph)
+    scale = 1000 * scene.unit_settings.scale_length
+    near = (parts[names[1]].center + parts[names[2]].center) * 0.5
+    profile = _ridge_profile(body.xyz * scale, (near - body.center) * scale)
+    # This stock uses an 8 mm radial thickness. Reject incompatible actuator dimensions.
+    if profile is None or not all(12 < parts[n].size * scale < 52 for n in names[1:]):
+        return None
+    if max(parts[n].size for n in names[1:]) >= 0.45 * body.size:
+        return None
+    if min(parts[n].size * scale for n in names[1:]) <= 0.25 * profile["ri"]:
+        return None
+    try:
+        layout = _layout_mount(profile, parts, names[1:], scale)
+    except ValueError:
+        return None
+    if layout is None:
+        return None
+    return profile, parts, body, scale, layout
+
+
+def _rim_fit(data, names, params):
+    profile, parts, body, scale, layout = data
+    state = _contact_insert(profile, body.xyz, body.faces, layout, parts, scale, **params)
+    if isinstance(state, str):
+        return None
+
+    # Bound the change in the signed material volume. Do not change total height.
+    def volume(points):
+        return np.linalg.det((points - points.mean(0))[np.array(body.faces)]).sum() / 6
+
+    original = volume(body.xyz)
+    if original <= 0:
+        return None
+    fraction = float(volume(state[0][0]) / original - 1)
+    if abs(fraction) > 0.08:
+        return None
+    if layout[1][0] != names[1]:
+        state = [state[0], state[2], state[1]]
+    props = dict(
+        volume_change=fraction,
+        angles_deg=layout[-1],
+        shift_mm=float(np.linalg.norm(next(iter(layout[3].values()))[:3, 3]) * scale),
+    )
+    return state, props
+
+
+def _write_rim(scene, names, data, state):
+    # Use the visible mesh itself. No hidden shape, constraint, or edit to payload keys.
+    for i, (n, (xyz, tri)) in enumerate(zip(names, state, strict=True)):
+        obj = scene.objects[n]
+        points = _apply_pose(np.linalg.inv(np.array(obj.matrix_world)), xyz)
+        if i == 0:
+            mesh = obj.data.copy()
+            mesh.vertices.foreach_set("co", points.astype(np.float32).ravel())
+        else:
+            mesh = bpy.data.meshes.new(obj.data.name + " contact")
+            mesh.from_pydata(points.tolist(), [], tri)
+            for mat in obj.data.materials:
+                mesh.materials.append(mat)
+            obj.modifiers.clear()
+        mesh.update()
+        obj.data = mesh
+    for n, pose in data[-1][3].items():
+        obj = scene.objects[n]
+        obj.matrix_world = mathutils.Matrix(pose) @ obj.matrix_world
+    bpy.context.view_layer.update()
+
+
+def _rim_plans(scene, contract):
+    plans = []
+    occupied = set()
+    for names, window in zip(contract["grasps"], contract["windows"], strict=True):
+        group = next(g for g in contract["groups"] if names[1] in g)
+        if not window or names[2] not in group or occupied.intersection(names):
+            plans.append([])
+            continue
+        f = sorted(window)[len(window) // 2]
+        data = _rim_state(scene, names, group, f)
+        if data is None:
+            plans.append([])
+            continue
+        occupied.update(names)
+        profile, _, _, _, layout = data
+        move = layout[0][:, 0]
+        if layout[1][0] != names[1]:
+            move = -move
+        options = []
+        size = profile["height"]
+        for ratio, width, gap, n in product((0.045, 0.065, 0.085), (0.043, 0.076), (0.15, 0.2, 0.245), (3, 6)):
+            depth = ratio * size
+            if depth <= profile["top"] - profile["cap"] or width * size >= 0.5 * profile["ri"]:
+                continue
+            params = dict(h=float(depth), width=float(width * size), gap=gap, n=n)
+            fit = _rim_fit(data, names, params)
+            if fit is None:
+                continue
+            state, details = fit
+            options.append((dict(anchor=f, params=params, **details), state, move))
+        plans.append(options)
+    return plans
+
+
+def _stress_lift(state, units, steps, travel, carry=0.0):
+    trace = []
+    seq = _lift_path(state, units, steps=steps, travel=travel, carry=carry)
+    score = _hold_probe(state, units, seq, trace)
+    w = min(abs(t[0]["quat"][0]) for t in trace)
+    angle = math.degrees(2 * math.acos(min(1.0, w)))
+    return dict(mm=score["max_drift_mm"], deg=angle, ok=bool(score["held"] and angle <= 6))
+
+
+def _screen_rims(plans, units):
+    records = []
+    for options in plans:
+        entries = []
+        for item, state, axis in options:
+            first = _stress_lift(state, units, 24, 0.02)
+            item["screen"] = first
+            if first["ok"]:
+                item["transfer"] = _stress_lift(state, units, 36, 0.018, 0.013)
+            if item.get("transfer", {}).get("ok"):
+                for label, sign in (("narrower", -1), ("wider", 1)):
+                    delta = axis * (sign * 2e-5 / units)
+                    moved = [state[0], (state[1][0] - delta, state[1][1]), (state[2][0] + delta, state[2][1])]
+                    item[label] = _stress_lift(moved, units, 24, 0.02)
+            entries.append(item)
+        records.append(entries)
+    return records
+
+
+def _choose_rim(options):
+    def rank(entry):
+        tests = [entry[n] for n in ("screen", "transfer", "wider", "narrower")]
+        cost = np.mean([min(5.0, s["mm"]) + 0.12 * min(15.0, s["deg"]) for s in tests])
+        return -sum(s["ok"] for s in tests), cost + abs(entry["volume_change"]) * 3
+
+    valid = [r for r in options if r.get("wider", {}).get("ok") or r.get("narrower", {}).get("ok")]
+    return min(valid, key=rank, default=None)
+
+
+def _bake_rims(scene, contract, scores):
+    records = []
+    for names, options in zip(contract["grasps"], scores, strict=True):
+        choice = _choose_rim(options)
+        entry = dict(grasp=names, options=len(options), chosen=choice)
+        if choice is not None:
+            group = next(g for g in contract["groups"] if names[1] in g)
+            data = _rim_state(scene, names, group, choice["anchor"])
+            fit = _rim_fit(data, names, choice["params"]) if data else None
+            if fit is None:
+                raise ValueError("Geometry changed before baking")
+            _write_rim(scene, names, data, fit[0])
+        records.append(entry)
+    return records
+
+
 def _grip_phase(request, phase):
     root = request.parent
     scene = bpy.context.scene
     contract = json.loads(request.read_text())
     options = root / "options.json"
+    if phase == "rim_screen":
+        units = scene.unit_settings.scale_length
+        plans = _rim_plans(scene, contract)
+        options.write_text(json.dumps(_screen_rims(plans, units), allow_nan=False))
+        return
     if phase == "screen":
         units = scene.unit_settings.scale_length
         plans = _grip_options(scene, contract, units)
         scores = _screen_grips(plans, units)
         options.write_text(json.dumps(scores, allow_nan=False))
-    elif phase == "bake":
-        route = _move_links(scene, contract, json.loads(options.read_text()))
+    elif phase in {"bake", "rim_bake"}:
+        apply = _bake_rims if phase == "rim_bake" else _move_links
+        route = apply(scene, contract, json.loads(options.read_text()))
         (root / "route.json").write_text(json.dumps(route, allow_nan=False))
         dest = root / "result.blend"
         if dest.resolve() == Path(bpy.data.filepath).resolve():
