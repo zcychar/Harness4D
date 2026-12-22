@@ -1735,6 +1735,24 @@ def _initial_support(scene, graph, body, names, others, units, floor):
     raise ValueError("Missing initial support")
 
 
+def _travel_window(target_mm, first, pre_frames):
+    """A supported motion can start already closed or stay low. Never infer a pickup."""
+    if not 0 <= first < len(target_mm) or not np.isfinite(target_mm).all():
+        raise ValueError("Invalid transport samples")
+    movement = target_mm[first:] - target_mm[first]
+    distance = np.linalg.norm(movement, axis=1)
+    peak = int(distance.argmax())
+    if distance[peak] < 10:
+        raise ValueError("Less than 10 mm of transport in the declared interval")
+    return dict(
+        peak=first + peak,
+        travel_mm=float(distance[peak]),
+        rise_mm=float(movement[:, 2].max()),
+        approach_frames=pre_frames,
+        truncated=pre_frames < 3,
+    )
+
+
 def _pickup_record(scene, graph, grip, span, population, data):
     units = scene.unit_settings.scale_length
     rate = data["rate"]
@@ -1744,7 +1762,8 @@ def _pickup_record(scene, graph, grip, span, population, data):
         raise ValueError("Replay frequency must be a multiple of native frame rate")
     start, end = int(span[0]), int(span[-1])
     begin = max(scene.frame_start, start - round(0.37 * fps))
-    if start - begin < 3 or len(span) < 3:
+    travel = data.get("transport_only", False)
+    if len(span) < 3 or (not travel and start - begin < 3):
         raise ValueError("Insufficient pre-contact or carry frames")
     scene.frame_set(begin)
     names = list(grip)
@@ -1780,7 +1799,7 @@ def _pickup_record(scene, graph, grip, span, population, data):
     target = np.array([step[0][0] for step in snapshots])
     lift = (target[:, 2] - target[0, 2]) * (1000 * units)
     # The last native frame interval may already interpolate the lift. Check up to its left boundary.
-    if np.max(np.abs(lift[: first - div + 1])) > 2 or np.max(lift) < 10:
+    if not travel and (np.max(np.abs(lift[: first - div + 1])) > 2 or np.max(lift) < 10):
         raise ValueError("No supported pickup with at least 10 mm lift")
     proxy = not data["context"] or support is None
     meta = dict(
@@ -1799,6 +1818,9 @@ def _pickup_record(scene, graph, grip, span, population, data):
         first=first,
         peak=int(np.argmax(lift)),
     )
+    if travel:
+        meta["travel_window"] = _travel_window(target * (1000 * units), first, start - begin)
+        meta["peak"] = meta["travel_window"]["peak"]
     if data.get("mount", {}).get("calibration") and data["context"]:
         # Still at the end of the author-specified transfer. Identify the actual
         # surface here; the initial support can belong to a different part.
@@ -2109,6 +2131,8 @@ def _pickup_replay(scene, data):
             path = [path[0]] * 4 + path
             meta["first"] += 4
             meta["peak"] += 4
+            if "travel_window" in meta:
+                meta["travel_window"]["peak"] = meta["peak"]
             row["settling"] = 4
             commands = _mount_path(path, meta, low, units)
             if entry is not None:
@@ -2128,6 +2152,10 @@ def _pickup_replay(scene, data):
         rot = np.array([[np.array(mathutils.Quaternion(p["quat"]).to_matrix()) for p in step] for step in trace])
         summary = _pickup_metrics(target, actual, ref, rot, meta["first"], meta["peak"])
         row.update(meta, **summary)
+        if "travel_window" in meta:
+            # The peak index refers to total displacement. Vertical pickup
+            # criteria have no interpretation on this diagnostic.
+            row.update(passed=None, on_time=None)
         if workspace:
             local = [((x - x.mean(0)) * (10 * units), faces) for x, faces in state[:3]]
             floor_mm = (support - state[0][0].mean(0)[2]) * units * 1000
@@ -2152,6 +2180,8 @@ def _pickup_replay(scene, data):
                 mount_offsets=(programmed[:, 1:3] - target[:, 1:3]).tolist(),
                 mount_test=_pickup_metrics(programmed, mount_pos, ref, mount_rot, meta["first"], meta["peak"]),
             )
+            if "travel_window" in meta:
+                row["mount_test"].update(passed=None, on_time=None)
         if data["trace"]:
             row.update(poses=trace, reference_mm=target[:, 0].tolist())
         if data.get("audit_volume"):

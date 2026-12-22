@@ -1717,3 +1717,73 @@ def test_only_requested_mount_intervals_define_mounted_coverage():
     for invalid in ([[2, 2]], [[3, 1]], [[True]], [[3.5]]):
         with pytest.raises(ValueError):
             _requested_motion_spans(invalid, None)
+
+
+def test_supported_travel_has_its_own_motion_peak_and_ignores_pre_roll():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    src = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(src.read_text())
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_travel_window"]
+    ns = {"np": np}
+    exec(compile(tree, str(src), "exec"), ns)
+    travel = ns["_travel_window"]
+    xyz = np.array([[0., 0., 35.], [0., 0., 0.], [10., 0., 0.], [4., 0., 2.]])
+    assert travel(xyz, 1, 1) == dict(peak=2, travel_mm=10.0, rise_mm=2.0, approach_frames=1, truncated=True)
+    assert not travel(xyz, 1, 4)["truncated"]
+    assert travel(xyz, 0, 0)["peak"] == 2
+    with pytest.raises(ValueError, match="10 mm"):
+        travel(xyz, 2, 1)
+    with pytest.raises(ValueError):
+        travel(xyz + np.nan, 1, 1)
+
+
+def test_supported_travel_requires_tracking_both_pads_and_all_visible_surfaces():
+    from harness4d.check import _travel_result
+
+    seat = dict(carry_both=9, carry_samples=10, paired_at_peak=True)
+    record = dict(
+        contact_volume={"seating": seat}, transport_audit=dict(complete=True, above=0),
+        floor_clearance={"clear": True}, status="evaluated", mount_test={"status": "driver_mismatch"},
+        max_drift_mm=2.0, max_angle_deg=6.0,
+    )
+    assert _travel_result(record, False)["carried"]
+    assert _travel_result(record, True)["carried"] is None
+    for diff in [
+        dict(floor_clearance={"clear": False}), dict(max_angle_deg=6.1), dict(max_drift_mm=2.1),
+        dict(contact_volume={"seating": seat | {"paired_at_peak": False}}),
+        dict(contact_volume={"seating": seat | {"carry_both": 8}}),
+        dict(transport_audit={"complete": True, "above": 1}),
+    ]:
+        assert _travel_result(record | diff, False)["carried"] is False
+    for diff in [
+        dict(floor_clearance={}), dict(status="driver_mismatch"), dict(contact_volume={"seating": None}),
+        dict(transport_audit={"complete": False, "above": 0}),
+    ]:
+        assert _travel_result(record | diff, False)["carried"] is None
+
+
+def test_supported_transport_must_not_count_as_an_observed_pickup(tmp_path):
+    from harness4d.check import (
+        _compare_free_motion,
+        _mount_windows,
+        _preclosed_windows,
+        _summarize_pickup,
+        validate_supported_transport,
+    )
+    a, b, replay = _free_example()
+    replay["settings"]["transport_only"] = True
+    contract = replay["settings"]["contract"]
+    with pytest.raises(ValueError):
+        _compare_free_motion(a, b, replay, 1.0)
+    with pytest.raises(ValueError):
+        _mount_windows(replay)
+    with pytest.raises(ValueError):
+        _preclosed_windows(replay, contract, replay["blend_sha256"])
+    with pytest.raises(ValueError):
+        _summarize_pickup(replay)
+    with pytest.raises(ValueError, match="known floor"):
+        validate_supported_transport("missing.blend", tmp_path, contract, floor_z=None, overlap_limit_mm3=1)

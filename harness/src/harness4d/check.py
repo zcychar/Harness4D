@@ -1081,6 +1081,7 @@ def _compare_free_motion(parent, candidate, report, limit_mm):
         report.get("blend_sha256") != candidate["blend_sha256"]
         or not cfg.get("context")
         or not report.get("context")
+        or cfg.get("transport_only")
         or cfg.get("approach") is not None
         or contract["groups"] != candidate["actor_groups"]
         or contract["grasps"] != candidate["grasp_roles"]
@@ -1926,6 +1927,8 @@ def propose_articulated_grip(
 
 def _summarize_pickup(report):
     """Separate absent evidence, mid-grasp transport and a witnessed lift."""
+    if report["settings"].get("transport_only"):
+        raise ValueError("A transport diagnostic cannot certify a pickup")
     rows = []
     blocked = False
     for r in report["records"]:
@@ -2434,6 +2437,8 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
 
 def _mount_windows(free):
     """Use only a recorded open, closing approach. Never route on pose accuracy."""
+    if free.get("settings", {}).get("transport_only"):
+        raise ValueError("Transport-only evidence cannot establish closure")
     if free.get("settings", {}).get("approach") is not None:
         raise ValueError("Synthetic entry cannot establish observed closure")
     contract = free["settings"]["contract"]
@@ -2478,7 +2483,7 @@ def _mount_audit(row, contract, limit):
         peak_mm3=max(t["peak_mm3"] or 0.0 for t in [payload, *stats]) if complete else None,
         controlled=None,
     )
-    if complete and timing is not None:
+    if complete and timing is not None and "travel_window" not in row:
         summary["controlled"] = bool(
             row["mount_test"]["passed"]
             and summary["above"] == 0
@@ -2567,6 +2572,63 @@ def validate_mounted_pickup(blend_path, out_dir, free, *, blender_bin=None, time
     )
 
 
+def _travel_result(row, mounted):
+    """Separate path tracking, bilateral proximity and penetration in a resting-start trial."""
+    audit = row["transport_audit"]
+    timing = row["contact_volume"]["seating"]
+    drive = row["mount_test"] if mounted else row
+    executed = drive["status"] == "evaluated"
+    follows = row["max_drift_mm"] <= 2 and row["max_angle_deg"] <= 6
+    paired = _paired_carry(timing)
+    floor = row.get("floor_clearance", {}).get("clear")
+    known = audit["complete"] and paired is not None and floor is not None
+    return dict(
+        measured=bool(executed and known),
+        driver_verified=executed,
+        follows=bool(follows),
+        paired=paired,
+        clear=bool(floor and not audit["above"]) if known else None,
+        carried=bool(follows and paired and floor and not audit["above"]) if executed and known else None,
+    )
+
+
+def validate_supported_transport(
+    blend_path, out_dir, contract, *, floor_z, overlap_limit_mm3, mounted=False, blender_bin=None, timeout=600.0
+):
+    """Replay the entire declared motion from a supported rest, including low or truncated motions.
+
+    This additional experiment has no pickup verdict. The load starts with zero
+    velocity. A segment with less than 10 mm of displacement or no verified
+    initial support is unavailable. Report a carry only with accurate drives,
+    tracking, bilateral proximity and the full contact-geometry check.
+    """
+    if floor_z is None or overlap_limit_mm3 is None:
+        raise ValueError("Transport diagnostics require a known floor and a volume limit")
+    mount = None
+    if mounted:
+        groups = {name: i for i, g in enumerate(contract["groups"]) for name in g}
+        if any(groups[left] != groups[right] for _, left, right in contract["grasps"]):
+            raise ValueError("Both mounted pads must belong to the same tool")
+        intervals, _ = _requested_motion_spans(contract["windows"], None)
+        if not intervals:
+            raise ValueError("No transport intervals to replay")
+        mount = dict(intervals=[list(t) for t in sorted(intervals)])
+    return validate_pickup(
+        blend_path,
+        out_dir,
+        contract,
+        rate=240,
+        context=True,
+        trace=True,
+        floor_z=floor_z,
+        overlap_limit_mm3=overlap_limit_mm3,
+        blender_bin=blender_bin,
+        timeout=timeout,
+        _mount=mount,
+        _transport_only=True,
+    )
+
+
 def validate_pickup(
     blend_path: str | Path,
     out_dir: str | Path,
@@ -2580,6 +2642,7 @@ def validate_pickup(
     blender_bin: str | None = None,
     timeout: float = 600.0,
     _mount: dict | None = None,
+    _transport_only: bool = False,
 ) -> dict[str, Any]:
     """Replay each supported grasp from before contact on a free payload.
 
@@ -2620,7 +2683,7 @@ def validate_pickup(
         raise ValueError("Invalid floor height")
     root = Path(out_dir).resolve()
     path = Path(blend_path).resolve()
-    dest = root / "pickup.json"
+    dest = root / ("transport.json" if _transport_only else "pickup.json")
     if path == dest.resolve():
         raise ValueError("Output cannot alias the input")
     root.mkdir(exist_ok=True, parents=True)
@@ -2640,6 +2703,10 @@ def validate_pickup(
         audit_volume=volume,
         overlap_limit_mm3=overlap_limit_mm3,
     )
+    if _transport_only:
+        if not context or floor_z is None or not trace or not volume or (_mount and "entry" in _mount):
+            raise ValueError("Transport requires the recorded scene and complete measurements")
+        cfg["transport_only"] = True
     if _mount is not None:
         if not context or not trace or not _mount.get("intervals"):
             raise ValueError("Require full mounted replay context and trace")
@@ -2678,11 +2745,16 @@ def validate_pickup(
                 if "contact_surfaces" in row:
                     stats = _pickup_overlap(row, overlap_limit_mm3)
                     row["contact_volume"] = stats
-                    if _mount is not None:
+                    if _transport_only:
+                        if "travel_window" not in row or row.get("passed") is not None:
+                            raise ValueError("Expected transport-only replay")
+                        row["transport_audit"] = _mount_audit(row, contract, overlap_limit_mm3)
+                        row["travel_result"] = _travel_result(row, _mount is not None)
+                    elif _mount is not None:
                         row["mount_audit"] = _mount_audit(row, contract, overlap_limit_mm3)
                     if "synthetic_entry" in row:
                         row["entry_audit"] = _audit_entry(row, contract, overlap_limit_mm3)
-                    elif context and stats["complete"] and row["status"] == "evaluated":
+                    elif not _transport_only and context and stats["complete"] and row["status"] == "evaluated":
                         floor_ok = row.get("floor_clearance", {}).get("clear", floor_z is None)
                         row["verified_transport"] = bool(row["passed"] and stats["clear"] and floor_ok)
                         if row["started_open"]:
@@ -3202,6 +3274,8 @@ def _preclosed_windows(trace, contract, digest):
     if trace.get("blend_sha256") != digest:
         raise ValueError("Stale free-body observation")
     cfg = trace.get("settings", {})
+    if cfg.get("transport_only"):
+        raise ValueError("Transport-only evidence cannot establish closure")
     if (
         not trace.get("context")
         or not cfg.get("context")

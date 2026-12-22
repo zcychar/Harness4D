@@ -28,6 +28,51 @@ def test_standalone_blender_scripts_parse() -> None:
 
 @pytest.mark.blender
 @pytest.mark.skipif(not HAS_BLENDER, reason="Headless Blender executable not installed.")
+def test_supported_transport_releases_a_keyed_body_between_open_pads(tmp_path: Path) -> None:
+    pytest.importorskip("manifold3d")
+    from harness4d.check import validate_pickup, validate_supported_transport
+
+    path = tmp_path / "slide.blend"
+    script = tmp_path / "slide.py"
+    script.write_text(
+        """import bpy, sys
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.frame_start, scene.frame_end = 1, 9
+scene.render.fps = 24
+for name, x in [('block', 0.), ('left', -.075), ('right', .075)]:
+    bpy.ops.mesh.primitive_cube_add(size=.04, location=(x, 0., .02))
+    obj = bpy.context.object
+    obj.name = name
+    for frame, y in ((1, 0.), (9, .06)):
+        obj.location.y = y
+        obj.keyframe_insert(data_path='location', frame=frame)
+scene.frame_set(1)
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
+""",
+        encoding="utf-8",
+    )
+    subprocess.run([
+        PATHS.blender_bin, "-b", "-t", "1", "--factory-startup", "--disable-autoexec",
+        "--python-exit-code", "2", "-P", str(script), "--", str(path),
+    ], check=True)
+    spec = dict(groups=[["block"], ["left", "right"]], grasps=[["block", "left", "right"]], windows=[list(range(2, 10))])
+    original = validate_pickup(path, tmp_path, spec, context=True, floor_z=0.0)
+    assert original["records"][0]["status"] == "unavailable"
+    for mounted in [False, True]:
+        record = validate_supported_transport(path, tmp_path / str(mounted), spec, floor_z=0.0, overlap_limit_mm3=10,
+                                              mounted=mounted)
+        row = record["records"][0]
+        assert row["travel_window"]["truncated"] and row["travel_window"]["rise_mm"] < 0.1
+        assert row["travel_window"]["travel_mm"] > 45 and row["max_drift_mm"] > 40
+        assert row["travel_result"]["measured"] and row["travel_result"]["carried"] is False
+        assert row["verified_pickup"] is row["seated_pickup"] is row["passed"] is None
+        assert (tmp_path / str(mounted) / "transport.json").is_file()
+    assert (tmp_path / "pickup.json").is_file()
+
+
+@pytest.mark.blender
+@pytest.mark.skipif(not HAS_BLENDER, reason="Headless Blender executable not installed.")
 def test_opposing_faces_inside_one_assembly(tmp_path: Path) -> None:
     path = tmp_path / "internal.blend"
     script = tmp_path / "internal.py"
