@@ -3933,12 +3933,118 @@ def _linked_geometry(scene, spec):
     return {name: result}
 
 
+def _capture_confinement(scene, graph, work, pairs):
+    """Export rigid translations only. Keep moving parts and every mesh in their original coordinate system."""
+    frames = scene.frame_end - scene.frame_start
+    if frames < 5 or frames > 1600:
+        return {}
+    scale = 1000 * scene.unit_settings.scale_length
+    fps = scene.render.fps / scene.render.fps_base
+    div = max(2, min(16, round(240 / fps)))
+    files = {}
+    for index, (outer, inner) in enumerate(pairs):
+        objs = [scene.objects[name] for name in (outer, inner)]
+        child = objs[1]
+        if child.parent or child.constraints or child.rigid_body or child.children or child.animation_data is None:
+            continue
+        anim = child.animation_data
+        if anim.drivers or anim.nla_tracks or not anim.action or anim.action.users > 1:
+            continue
+        if any(
+            c.data_path == "delta_location"
+            for layer in anim.action.layers
+            for strip in layer.strips
+            for bag in strip.channelbags
+            for c in bag.fcurves
+        ):
+            continue
+        scene.frame_set(scene.frame_start)
+        init = [_Surface(obj, graph) for obj in objs]
+        # Centring several thousand vertices in float32 can look like a small
+        # deformation even for a pure translation. Keep the rigidity threshold.
+        origin = init[0].xyz.mean(0, dtype=np.float64)
+        X = [(s.xyz - s.xyz.mean(0, dtype=np.float64)) * scale for s in init]
+        F = [np.asarray(s.faces, dtype=int) for s in init]
+        if min(len(x) for x in X) < 8 or max(len(x) for x in X) > 100000:
+            continue
+        if np.any(np.ptp(X[1], axis=0)[:2] >= np.ptp(X[0], axis=0)[:2]):
+            continue
+        d = np.linalg.norm(X[0][:, :2], axis=1)
+        if np.min(np.linalg.norm(X[1][:, :2], axis=1)) >= d.max():
+            continue
+        P = []
+        for tick in range(frames * div + 1):
+            scene.frame_set(scene.frame_start + tick // div, subframe=(tick % div) / div)
+            if np.linalg.norm(child.delta_location) > 1.0e-9:
+                break
+            parts = [_Surface(obj, graph) for obj in objs]
+            if any(
+                len(s.xyz) != len(x)
+                or np.abs(scale * (s.xyz - s.xyz.mean(0, dtype=np.float64)) - x).max() > 0.001
+                or not np.array_equal(s.faces, f)
+                for s, x, f in zip(parts, X, F, strict=True)
+            ):
+                break
+            P.append([(s.xyz.mean(0, dtype=np.float64) - origin) * scale for s in parts])
+        else:
+            name = f"enclosed_{index}.npz"
+            np.savez(work / name, x=X[0], f=F[0], y=X[1], g=F[1], poses=P, substeps=div)
+            files[inner] = dict(outer=outer, file=name)
+    scene.frame_set(scene.frame_start)
+    return files
+
+
+def _apply_confinement(scene, corrections):
+    records = {}
+    scale = 1000 * scene.unit_settings.scale_length
+    for name, change in corrections.items():
+        obj = scene.objects[name]
+        if obj.parent or obj.constraints or obj.rigid_body or obj.children or not obj.animation_data:
+            raise ValueError("Not an isolated translated body")
+        values = np.asarray(change["delta"]) / scale
+        slopes = np.asarray(change["slope"]) / scale
+        if values.shape != (scene.frame_end - scene.frame_start + 1, 2) or slopes.shape != values.shape:
+            raise ValueError("Unexpected motion length")
+        for i, point in enumerate(values):
+            for axis, v in enumerate(point):
+                obj.delta_location[axis] = float(v)
+                obj.keyframe_insert(data_path="delta_location", index=axis, frame=scene.frame_start + i)
+        curves = [
+            curve
+            for layer in obj.animation_data.action.layers
+            for strip in layer.strips
+            for bag in strip.channelbags
+            for curve in bag.fcurves
+            if curve.data_path == "delta_location"
+        ]
+        if len(curves) != 2:
+            raise ValueError("Unexpected location channels")
+        for cu in curves:
+            axis = cu.array_index
+            for i, p in enumerate(cu.keyframe_points):
+                p.interpolation = "BEZIER"
+                p.handle_left_type = p.handle_right_type = "FREE"
+                t = scene.frame_start + i
+                p.handle_left = (t - 1 / 3, values[i, axis] - slopes[i, axis] / 3)
+                p.handle_right = (t + 1 / 3, values[i, axis] + slopes[i, axis] / 3)
+            cu.update()
+        records[name] = dict(changed=True, **change["info"])
+    scene.frame_set(scene.frame_start)
+    return records
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
     graph = bpy.context.evaluated_depsgraph_get()
     data = json.loads(request.read_text())
-    if "link_evidence" in data:
+    if "observed_enclosures" in data:
+        records = _capture_confinement(scene, graph, request.parent, data["observed_enclosures"])
+        (request.parent / "enclosures.json").write_text(json.dumps(records))
+        return
+    if "confined_motion" in data:
+        records = _apply_confinement(scene, data["confined_motion"])
+    elif "link_evidence" in data:
         records = _linked_geometry(scene, data)
     elif "feedback" in data:
         records = _apply_feedback(scene, data)

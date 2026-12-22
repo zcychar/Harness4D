@@ -753,3 +753,61 @@ def test_links_need_matching_audit(tmp_path):
         prepare_contact_geometry(p, tmp_path / "output", dict(groups=[["a"], ["b"]]), links_from={})
     with pytest.raises(ValueError, match="bounded continuity"):
         prepare_contact_geometry(p, tmp_path / "output", dict(groups=[["a"], ["b"]]), continuity=-1.0)
+
+
+def test_confinement_requires_unique_supported_motion(tmp_path):
+    from harness4d.check import _confinement_pairs, prepare_contact_geometry
+
+    groups = [["u"], ["v"], ["w"], ["x"]]
+    data = dict(
+        samples=11,
+        substeps=2,
+        start=0,
+        events=[[4, [["v", "u"]]]],
+        linked_surfaces=[dict(target="u", tool="w", bilateral_near=6, crossing=0, moving_intervals=3)],
+    )
+    assert _confinement_pairs(data, groups) == [("u", "v")]
+    assert not _confinement_pairs(data, [["u"], ["v", "x"], ["w"]])
+    data["events"].append([5, [["v", "x"]]])
+    assert not _confinement_pairs(data, groups)
+    p = tmp_path / "load.blend"
+    p.write_bytes(b"parent")
+    with pytest.raises(ValueError, match="Stale enclosure"):
+        prepare_contact_geometry(p, tmp_path / "edit", dict(groups=groups), enclosure_from=data)
+    assert p.read_bytes() == b"parent"
+
+
+def test_confinement_requires_closed_regular_sections():
+    from harness4d.check import _radial_rings
+
+    n = 24
+    t = np.arange(n) * 2 * np.pi / n
+    x = np.vstack(
+        [np.column_stack((r * np.cos(t), r * np.sin(t), np.full(n, z))) for r, z in [(3, 0), (3, 2), (2, 2), (2, 0)]]
+    )
+    f = []
+    for i in range(4):
+        for j in range(n):
+            a = i * n + j
+            b = i * n + (j + 1) % n
+            f.extend([[a, b, (b + n) % len(x)], [(b + n) % len(x), (a + n) % len(x), a]])
+    f = np.array(f)
+    assert _radial_rings(x, f) == n
+    assert _radial_rings(x, f[:-1]) is None
+    x[3, 0] += 0.1
+    assert _radial_rings(x, f) is None
+
+
+def test_confinement_curve_does_not_move_endpoints_or_bridge_missing_coverage():
+    from harness4d.check import _confinement_curve
+
+    t = np.linspace(0, 1, 81)
+    limit = np.full(len(t), 5.0)
+    rel = np.column_stack((6 * np.sin(np.pi * t), np.zeros_like(t)))
+    inside = np.ones(len(t), bool)
+    out = _confinement_curve(rel, limit, inside, 4)
+    assert out and out["info"]["max_shift_mm"] >= 0.999
+    assert np.allclose(np.asarray(out["delta"])[[0, -1]], 0)
+    assert np.allclose(np.asarray(out["slope"])[[0, -1]], 0)
+    assert _confinement_curve(rel, limit, ~inside, 4) is None
+    assert _confinement_curve(rel * 2, limit, inside, 4) is None

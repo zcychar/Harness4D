@@ -1527,6 +1527,220 @@ def _contact_feedback(trace, contract, digest):
     return spans
 
 
+def _confinement_pairs(audit, groups):
+    """Consider a persistently opposed body and an independent, otherwise unconstrained member."""
+    from collections import Counter
+
+    names = {n: len(g) for g in groups for n in g}
+    history = [q["pair"] for q in _pair_history(audit)]
+    if any(n not in names for pair in history for n in pair):
+        raise ValueError("Unknown collision partner")
+    count = Counter(n for pair in history for n in pair)
+    steps = audit["substeps"]
+    if steps <= 0:
+        raise ValueError("Invalid substep count")
+    frames = (audit["samples"] - 1) // steps + 1
+    allowed = set()
+    for row in audit.get("linked_surfaces", []):
+        outer = row["target"]
+        if row["tool"] not in names or outer not in names:
+            raise ValueError("Unknown linkage")
+        if row["crossing"] or row["bilateral_near"] != frames or row["moving_intervals"] < 1:
+            continue
+        for pair in history:
+            if outer not in pair or row["tool"] in pair:
+                continue
+            inner = pair[1 - pair.index(outer)]
+            if names[outer] == names[inner] == 1 and count[inner] == 1:
+                allowed.add((outer, inner))
+    return sorted(allowed) if len(allowed) == 1 else []
+
+
+def _radial_rings(xyz, faces):
+    """Verify actual regular coaxial rings, rather than approximating arbitrary meshes by circles."""
+    edges = np.vstack((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+    ij, hits = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+    if (hits != 2).any() or len(ij) * 2 != len(np.unique(edges, axis=0)):
+        return None
+    r = np.linalg.norm(xyz[:, :2], axis=1)
+    h = xyz[:, 2]
+    mask = np.ones(len(xyz), bool)
+    labels = np.empty(len(xyz), int)
+    n = None
+    for i in range(256):
+        ids = np.flatnonzero(mask)
+        if not len(ids):
+            break
+        a = ids[0]
+        members = ids[(abs(h[ids] - h[a]) < 0.001) & (abs(r[ids] - r[a]) < 0.001)]
+        if len(members) < 16 or (n is not None and len(members) != n):
+            return None
+        n = len(members)
+        phi = np.sort(np.arctan2(xyz[members, 1], xyz[members, 0]))
+        if np.abs(np.diff(np.r_[phi, phi[0] + 2 * np.pi]) - 2 * np.pi / n).max() > 0.002:
+            return None
+        mask[members] = False
+        labels[members] = i
+    if mask.any() or n is None:
+        return None
+    angle = np.arctan2(xyz[:, 1], xyz[:, 0])
+    turn = angle[ij[:, 0]] - angle[ij[:, 1]]
+    if np.max(np.abs(np.arctan2(np.sin(turn), np.cos(turn)))) > 2 * np.pi / n + 0.002:
+        return None
+    # A connected closed meridian only, no internal webs or disconnected end pieces.
+    graph = [set() for _ in range(labels.max() + 1)]
+    for a, b in labels[ij]:
+        if a != b:
+            graph[a].add(b)
+            graph[b].add(a)
+    if min(map(len, graph)) != 2 or max(map(len, graph)) != 2:
+        return None
+    reached = {0}
+    for _ in graph:
+        reached.update(*(graph[u] for u in tuple(reached)))
+    return n if len(reached) == len(graph) else None
+
+
+def _clearance_disks(x, f, y, g, poses):
+    n = _radial_rings(x, f)
+    if n is None or not np.isfinite(poses).all() or np.ptp(poses[:, 1, 2]) > 0.01:
+        return None
+    rel = poses[:, 1] - poses[:, 0]
+    h = x[:, 2]
+    r = np.linalg.norm(x[:, :2], axis=1)
+    low = rel[:, 2] + np.min(y[:, 2])
+    high = rel[:, 2] + np.max(y[:, 2])
+    if np.max(high) >= h.max() - 0.1 * np.ptp(h):
+        return None
+
+    def rising(v, t):
+        i, j = t.ravel(), np.roll(t, 1, axis=1).ravel()
+        ok = v[i, 2] > v[j, 2] + 0.001
+        return i[ok], j[ok]
+
+    i, j = rising(x, f)
+    ea, eb = rising(y, g)
+    limits = np.full(len(poses), np.inf)
+    active = np.where((high > h.min() - 0.5) & (low < h.max() + 0.5))[0]
+    rho = np.linalg.norm(y[:, :2], axis=1)
+    tz = np.unique(np.round(h, 3))
+    qy = np.unique(np.round(y[:, 2], 4))
+    if len(qy) > 512 or len(tz) > 512:
+        return None
+    cache = {}
+    for m in active:
+        z = rel[m, 2]
+        if round(z, 5) in cache:
+            limits[m] = cache[round(z, 5)]
+            continue
+        # Test each change of slope. The inner inscribed radius bounds the wall
+        # from below. Vertex radii interpolated on the member bound it from above.
+        levels = np.unique(np.r_[tz, qy + z, low[m], high[m]])
+        levels = levels[(levels >= max(h.min(), low[m]) - 0.002) & (levels <= min(h.max(), high[m]) + 0.002)]
+        best = np.inf
+        for height in levels:
+            ii = (h[i] > height - 0.002) & (h[j] < height + 0.002)
+            jj = (y[ea, 2] + z > height - 0.002) & (y[eb, 2] + z < height + 0.002)
+            if not (np.any(ii) and np.any(jj)):
+                continue
+            u = np.clip((height - h[j[ii]]) / (h[i[ii]] - h[j[ii]]), 0.0, 1.0)
+            wall = np.min(r[j[ii]] + (r[i[ii]] - r[j[ii]]) * u) * np.cos(np.pi / n)
+            v = np.clip((height - z - y[eb[jj], 2]) / (y[ea[jj], 2] - y[eb[jj], 2]), 0.0, 1.0)
+            breadth = np.max(rho[eb[jj]] + (rho[ea[jj]] - rho[eb[jj]]) * v)
+            best = min(best, wall - breadth - 0.5)
+        limits[m] = best
+        cache[round(z, 5)] = best
+    if len(active) < len(rel) // 3 or limits.min() <= 0:
+        return None
+    radial = np.linalg.norm(rel[:, :2], axis=1)
+    danger = radial > limits
+    if not danger.any() or danger[0] or danger[-1] or radial[active[0]] >= limits[active[0]]:
+        return None
+    if max(radial[active] / limits[active]) > 1.5:
+        return None
+    enclosed = (abs(low - h.min()) < 0.1 * np.ptp(y[:, 2])) & (high > h.min() + 0.9 * np.ptp(y[:, 2]))
+    if not np.all(enclosed[danger]):
+        return None
+    return rel[:, :2], limits, enclosed
+
+
+def _confinement_curve(rel, limit, inside, div):
+    """A clamped cubic additive offset minimizing displacement, velocity and acceleration."""
+    from scipy.interpolate import CubicSpline
+    from scipy.ndimage import binary_dilation
+    from scipy.optimize import minimize
+
+    n = (len(rel) - 1) // div + 1
+    if n < 6 or (len(rel) - 1) % div or not np.isfinite(rel).all():
+        return None
+    radius = np.linalg.norm(rel, axis=1)
+    start = np.maximum(0.0, radius - limit)
+    init = (-rel * (start / np.maximum(radius, 1.0e-6))[:, None])[::div]
+    t = np.arange(len(rel)) / div
+    need = np.zeros(n, bool)
+    need[np.flatnonzero(start > 0) // div] = True
+    selected = np.where(binary_dilation(need, iterations=4) & inside[::div])[0]
+    selected = selected[(selected > 0) & (selected < n - 1)]
+    if not len(selected) or len(selected) > 256:
+        return None
+    spl = CubicSpline(np.arange(n), np.eye(n)[:, selected], axis=0, bc_type="clamped")
+    basis = spl(t)
+    relevant = np.where(np.isfinite(limit) & (np.abs(basis).max(1) > 1.0e-10))[0]
+    speed = spl(t, nu=1)
+    acc = spl(t, nu=2)
+    system = (basis.T @ basis + 0.8 * speed.T @ speed + 6 * acc.T @ acc) / div
+
+    def func(u):
+        v = u.reshape(-1, 2)
+        g = system @ v
+        return 0.5 * np.sum(v * g), g.ravel()
+
+    b = basis[relevant]
+    rr = rel[relevant]
+    ell = limit[relevant]
+
+    def constraint(u):
+        d = rr + b @ u.reshape(-1, 2)
+        return ell - np.linalg.norm(d, axis=1)
+
+    def jac(u):
+        q = rr + b @ u.reshape(-1, 2)
+        q = -q / np.maximum(1.0e-9, np.linalg.norm(q, axis=1)[:, None])
+        return (q[:, None, :] * b[:, :, None]).reshape(len(q), -1)
+
+    if not len(relevant):
+        return None
+    res = minimize(
+        func,
+        init[selected].ravel(),
+        method="SLSQP",
+        jac=True,
+        constraints=[dict(type="ineq", fun=constraint, jac=jac)],
+        options=dict(ftol=1.0e-8, maxiter=150),
+    )
+    if not res.success:
+        return None
+    delta = basis @ res.x.reshape(-1, 2)
+    slope = (speed @ res.x.reshape(-1, 2))[::div]
+    if not np.isfinite(delta).all() or np.max(np.linalg.norm(rel + delta, axis=1) - limit) > 0.001:
+        return None
+    move = np.linalg.norm(delta, axis=1)
+    if np.any(move[~inside] > 0.01) or move.max() > 0.5 * limit.min():
+        return None
+    return dict(
+        delta=delta[::div].tolist(),
+        slope=slope.tolist(),
+        info=dict(max_shift_mm=float(move.max()), required_mm=float(start.max()), samples=len(delta)),
+    )
+
+
+def _confinement_proposal(data):
+    limits = _clearance_disks(data["x"], data["f"], data["y"], data["g"], data["poses"])
+    if limits is not None:
+        return _confinement_curve(*limits, int(data["substeps"]))
+    return None
+
+
 def prepare_contact_geometry(
     blend_path: str | Path,
     out_dir: str | Path,
@@ -1554,6 +1768,7 @@ def prepare_contact_geometry(
     preload_mm: float = 0.0,
     links_from: dict[str, Any] | None = None,
     continuity: float = 0.0,
+    enclosure_from: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Prepare an isolated candidate for seam repair or support-aware rigid placement.
 
@@ -1590,6 +1805,12 @@ def prepare_contact_geometry(
     This is a kinematic proposal only. It needs an independent sweep, attachment
     check and free-body replay. A co-moving pair has no observed closing event.
 
+    With enclosure_from, require an audited, continuously opposed moving shell
+    and an otherwise isolated internal actor. Propose a bounded planar correction
+    to the inner path only, retaining the original keys and support height.
+    The constraint is sampled. It does not certify contact or recover the hidden
+    path from observations. Always audit the resulting file independently.
+
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
     """
@@ -1606,6 +1827,12 @@ def prepare_contact_geometry(
     root.mkdir(exist_ok=True, parents=True)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     settings: dict[str, Any] = {"groups": contract["groups"]}
+    if enclosure_from is not None:
+        if any(x is not None for x in (links_from, layout_from, joint_from, approach_from, feedback_from)):
+            raise ValueError("Evaluate enclosure proposals independently")
+        if enclosure_from.get("blend_sha256") != sha:
+            raise ValueError("Stale enclosure observations")
+        settings.update(observed_enclosures=_confinement_pairs(enclosure_from, contract["groups"]))
     if not 0 <= continuity <= 100 or (continuity and links_from is None):
         raise ValueError("Use bounded continuity on an audited link pair")
     if links_from is not None:
@@ -1721,6 +1948,27 @@ def prepare_contact_geometry(
             "--geometry-request",
             str(request),
         ]
+        if enclosure_from is not None:
+            changes = {}
+            if settings["observed_enclosures"]:
+                capture = subprocess.run(
+                    cmd, env=build_headless_blender_env(exe), timeout=timeout, capture_output=True, text=True
+                )
+                if capture.returncode:
+                    raise RuntimeError(f"Motion extraction failed: {capture.stderr[-800:]} {capture.stdout[-1200:]}")
+                if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+                    raise RuntimeError("Parent changed during enclosure proposal")
+                captured = json.loads((work / "enclosures.json").read_text())
+                for name, entry in captured.items():
+                    item = work / entry["file"]
+                    if item.parent != work or (entry["outer"], name) not in settings["observed_enclosures"]:
+                        raise ValueError("Unexpected motion data")
+                    with np.load(item, allow_pickle=False) as data:
+                        result = _confinement_proposal(data)
+                    if result:
+                        result["info"]["outer"] = entry["outer"]
+                        changes[name] = result
+            request.write_text(json.dumps(dict(confined_motion=changes), allow_nan=False))
         proc = subprocess.run(cmd, env=build_headless_blender_env(exe), timeout=timeout, capture_output=True, text=True)
         if proc.returncode:
             raise RuntimeError(f"Geometry preparation failed: {proc.stderr[-800:]} {proc.stdout[-1200:]}")
@@ -1730,7 +1978,9 @@ def prepare_contact_geometry(
         if not any(r["changed"] for r in records.values()):
             shutil.copyfile(path, work / "result.blend")
         result = dict(
-            operation="links"
+            operation="confinement"
+            if enclosure_from is not None
+            else "links"
             if links_from is not None
             else "feedback"
             if feedback_from is not None
