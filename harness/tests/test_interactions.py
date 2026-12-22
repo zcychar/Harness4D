@@ -657,3 +657,54 @@ def test_summary_separates_verified_transfer_from_open_pickup():
     assert not no_backend["blocked"] and not no_backend["transfers"] and not no_backend["seated"]
     row["passed"] = False
     assert _summarize_pickup(r)["blocked"]
+
+
+def test_link_channels_preserve_geometry_and_correct_skew_edge_gap():
+    import ast
+    import math
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import harness4d.check as check
+
+    p = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(p.read_text())
+    tree.body = [
+        r
+        for r in tree.body
+        if isinstance(r, ast.FunctionDef)
+        and r.name in {"_limited_link_path", "_shape_channels", "_interior_edge_distance"}
+    ]
+    ns = dict(np=np, math=math)
+    exec(compile(tree, str(p), "exec"), ns)
+
+    def tri(x):
+        a = np.array(x, dtype=float)
+        return SimpleNamespace(xyz=a, faces=[[0, 1, 2]], lo=a.min(0), hi=a.max(0))
+
+    a = tri([(-1, 0, 0), (1, 0, 0), (0, 0, -1)])
+    b = tri([(0, -1, 0.2), (0, 1, 0.2), (0, 0, 1.2)])
+    assert abs(ns["_interior_edge_distance"](a, b, 1.0) - 0.2) < 1e-8
+    q = np.zeros((31, 2))
+    q[5:16, 0] = 0.05
+    q[17:22, 1] = 0.03
+    assert np.array_equal(ns["_limited_link_path"](q, 0), q)
+    p = ns["_limited_link_path"](q, 6)
+    assert np.all(p >= q) and np.linalg.norm(np.diff(p, axis=0)) < np.linalg.norm(np.diff(q, axis=0))
+    result = np.zeros((31, 7, 3))
+    result[:, 2:4, :2] = p[:, None, :]
+    channels = ns["_shape_channels"](result, 1e-10)
+    assert len(channels) == 2
+    assert all(abs(w).max() <= 1 for _, w in channels)
+    assert np.allclose(sum(spatial[None] * w[:, None, None] for spatial, w in channels), result)
+
+
+def test_links_need_matching_audit(tmp_path):
+    from harness4d.check import prepare_contact_geometry
+
+    p = tmp_path / "input.blend"
+    p.write_bytes(b"input")
+    with pytest.raises(ValueError, match="Stale link"):
+        prepare_contact_geometry(p, tmp_path / "output", dict(groups=[["a"], ["b"]]), links_from={})
+    with pytest.raises(ValueError, match="bounded continuity"):
+        prepare_contact_geometry(p, tmp_path / "output", dict(groups=[["a"], ["b"]]), continuity=-1.0)

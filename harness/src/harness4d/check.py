@@ -1381,6 +1381,8 @@ def prepare_contact_geometry(
     feedback_from: dict[str, Any] | None = None,
     slip_gain: float = 0.0,
     preload_mm: float = 0.0,
+    links_from: dict[str, Any] | None = None,
+    continuity: float = 0.0,
 ) -> dict[str, Any]:
     """Prepare an isolated candidate for seam repair or support-aware rigid placement.
 
@@ -1412,6 +1414,11 @@ def prepare_contact_geometry(
     of tangential residuals. preload_mm is the inward installation adjustment
     of each opposing link. Neither proposal changes the load or its path.
 
+    With links_from, use one audited pair of mesh islands to propose small
+    rotations on new, additive shape channels. continuity regularizes velocity.
+    This is a kinematic proposal only. It needs an independent sweep, attachment
+    check and free-body replay. A co-moving pair has no observed closing event.
+
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
     """
@@ -1428,6 +1435,21 @@ def prepare_contact_geometry(
     root.mkdir(exist_ok=True, parents=True)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     settings: dict[str, Any] = {"groups": contract["groups"]}
+    if not 0 <= continuity <= 100 or (continuity and links_from is None):
+        raise ValueError("Use bounded continuity on an audited link pair")
+    if links_from is not None:
+        if any(x is not None for x in (layout_from, joint_from, approach_from, feedback_from)):
+            raise ValueError("Evaluate the link proposal independently")
+        if links_from.get("blend_sha256") != sha:
+            raise ValueError("Stale link observations")
+        groups = {n: i for i, g in enumerate(contract["groups"]) for n in g}
+        observations = links_from.get("linked_surfaces")
+        if not observations or any(
+            r["tool"] not in groups or r["target"] not in groups or groups[r["tool"]] == groups[r["target"]]
+            for r in observations
+        ):
+            raise ValueError("Expected observed external link interactions")
+        settings.update(link_evidence=observations, continuity=continuity)
     if not 0 <= slip_gain <= 1 or not 0 <= preload_mm <= 0.1:
         raise ValueError("Unsafe feedback gain or preload")
     if (feedback_from is not None) != bool(slip_gain or preload_mm):
@@ -1537,7 +1559,9 @@ def prepare_contact_geometry(
         if not any(r["changed"] for r in records.values()):
             shutil.copyfile(path, work / "result.blend")
         result = dict(
-            operation="feedback"
+            operation="links"
+            if links_from is not None
+            else "feedback"
             if feedback_from is not None
             else "articulation"
             if joint_from is not None

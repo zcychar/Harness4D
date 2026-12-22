@@ -3410,12 +3410,395 @@ def _apply_feedback(scene, spec):
     return records
 
 
+def _interior_edge_distance(a, b, bound):
+    """Complete a vertex/face upper bound with interior edge/edge candidates."""
+
+    def edges(obj, other):
+        tri = np.asarray(obj.faces)
+        ids = np.unique(np.sort(np.stack([tri.ravel(), np.roll(tri, 1, axis=1).ravel()], axis=1), axis=1), axis=0)
+        p, q = obj.xyz[ids].swapaxes(0, 1)
+        lo = np.minimum(p, q)
+        hi = np.maximum(p, q)
+        keep = ((lo <= other.hi + bound) & (hi >= other.lo - bound)).all(1)
+        return p[keep], (q - p)[keep], lo[keep], hi[keep]
+
+    x, u, lower, h = edges(a, b)
+    y, v, low, high = edges(b, a)
+    if not (len(x) and len(y)):
+        return bound
+
+    def dot(p, q):
+        return np.einsum("ij,ij->i", p, q)
+
+    best = bound * bound
+    count = max(1, 65536 // len(y))
+    for k in range(0, len(x), count):
+        i, j = np.where(((lower[k : k + count, None] <= high + bound) & (h[k : k + count, None] >= low - bound)).all(2))
+        if not len(i):
+            continue
+        i = i + k
+        p, q = u[i], v[j]
+        r = x[i] - y[j]
+        aa, bb, cc = dot(p, p), dot(p, q), dot(q, q)
+        d, e = dot(p, r), dot(q, r)
+        det = aa * cc - bb * bb
+        safe = det > 1e-12 * aa * cc
+        inv = 1 / np.where(safe, det, 1.0)
+        s = (bb * e - cc * d) * inv
+        t = (aa * e - bb * d) * inv
+        keep = safe & (s > 0) & (s < 1) & (t > 0) & (t < 1)
+        if keep.any():
+            w = r[keep] + s[keep, None] * p[keep] - t[keep, None] * q[keep]
+            best = min(best, float(dot(w, w).min()))
+    return float(math.sqrt(best))
+
+
+def _pin_model(xyz, links, faces):
+    """Point the major axes toward the area-weighted housing, not dense fasteners."""
+    rest = np.ones(len(xyz), bool)
+    rest[np.concatenate([part[0] for part in links])] = False
+    tri = np.asarray(faces)
+    a, b, w = xyz[tri[rest[tri].all(1)]].swapaxes(0, 1)
+    area = np.linalg.norm(np.cross(a - b, a - w), axis=1)
+    if not area.sum():
+        raise ValueError("Missing carrier")
+    center = np.average((a + b + w) / 3, axis=0, weights=area)
+    pivots, axes, centers = [], [], []
+    for ids, _ in links:
+        p = xyz[ids]
+        c = p.mean(0)
+        v = np.linalg.svd(p - c, full_matrices=False)[2][0]
+        if (center - c) @ v < 0:
+            v = -v
+        t = (p - c) @ v
+        if (center - c) @ v < 0.35 * t.max():
+            raise ValueError("Uncertain hinge end")
+        pivots.append(p[t >= np.quantile(t, 0.93)].mean(0))
+        axes.append(v)
+        centers.append(c)
+    if axes[0] @ axes[1] < 0.5:
+        raise ValueError("Inconsistent link axes")
+    axis = _unit(np.cross(centers[1] - centers[0], _unit(axes[0] + axes[1])))
+    return axis, pivots
+
+
+def _associated_vertices(xyz, faces, links):
+    """Keep small islands, such as end caps, with the nearer link."""
+    from collections import defaultdict
+
+    sets = [set(sel.tolist()) for sel, _ in links]
+    remaining = set(range(len(xyz))) - sets[0] - sets[1]
+    adj = defaultdict(set)
+    for face in faces:
+        if face[0] in remaining:
+            for i in face:
+                adj[i].update(face)
+    length = min(np.linalg.norm(np.ptp(xyz[sel], axis=0)) for sel, _ in links)
+    while remaining:
+        start = remaining.pop()
+        block = {start}
+        stack = [start]
+        while stack:
+            for i in adj[stack.pop()]:
+                if i in remaining:
+                    remaining.remove(i)
+                    block.add(i)
+                    stack.append(i)
+        points = xyz[list(block)]
+        if np.linalg.norm(np.ptp(points, axis=0)) > 0.15 * length:
+            continue
+        d = [np.linalg.norm(xyz[sel] - points.mean(0), axis=1).min() for sel, _ in links]
+        if min(d) < 0.06 * length and 2 * min(d) < max(d):
+            sets[int(np.argmin(d))].update(block)
+    return [np.array(sorted(ids)) for ids in sets]
+
+
+def _limited_link_path(minimum, weight):
+    """Minimize squared opening and temporal variation above one-sided clearances."""
+    q = minimum.copy()
+    if weight == 0 or len(q) < 2:
+        return q
+    prev = q[:-1].copy()
+    for _ in range(100):
+        prev[:] = q[:-1]
+        right = q[1:].copy()
+        q[1:-1] = (prev[:-1] + right[1:]) * weight / (1 + 2 * weight)
+        q[0] = right[0] * weight / (1 + weight)
+        q[-1] = prev[-1] * weight / (1 + weight)
+        np.maximum(q, minimum, out=q)
+    return q
+
+
+def _link_pose(pad, pivot, axis, theta):
+    return _Surface.fragment((pad.xyz - pivot) @ _turn(axis, theta).T + pivot, slice(None), pad.faces)
+
+
+def _clear_turn(pad, obstacles, pivot, axis):
+    """Smallest outward turn that clears the obstacles; bounded, unilateral."""
+
+    def free(t):
+        probe = _link_pose(pad, pivot, axis, t)
+        return not any(probe.intersects(x) for x in obstacles)
+
+    step = 0.01
+    reach = np.linalg.norm(pad.xyz - pivot, axis=1).max()
+    for j in range(1, 11):
+        hi = j * step
+        if not free(hi):
+            continue
+        lo = hi - step
+        for _ in range(10):
+            mid = (lo + hi) * 0.5
+            if free(mid):
+                hi = mid
+            else:
+                lo = mid
+        stop = min(0.10, hi + 0.22 / reach)
+        return stop if free(stop) else hi
+    return None
+
+
+def _close_turn(pad, body, pivot, axis):
+    """Close a nearly seated rigid pair to a nominal distance in millimetres."""
+
+    def distance(t):
+        q = _link_pose(pad, pivot, axis, t)
+        g, _ = _clearance(body, q)
+        return g if g <= 0 else _interior_edge_distance(q, body, g)
+
+    start = distance(0.0)
+    if not 0.31 < start <= 2.0:
+        return 0.0
+    reach = float(np.linalg.norm(pad.xyz - pivot, axis=1).max())
+    lo, hi = 0.0, min(0.05, 3.0 / reach)
+    if distance(hi) > 0.25:
+        raise ValueError("Approach misses the moving target")
+    for _ in range(14):
+        mid = (lo + hi) * 0.5
+        if distance(mid) > 0.25:
+            lo = mid
+        else:
+            hi = mid
+    if not 0.24 <= distance(lo) <= 0.26:
+        raise ValueError("Could not seat opposing surfaces")
+    return lo
+
+
+def _shape_channels(delta, tol):
+    """Produce a bounded relative-key basis without replacing the source action."""
+    mat = delta.reshape(len(delta), -1)
+    val, vec = np.linalg.eigh(mat @ mat.T)
+    limit = math.sqrt(float(max(val[-1], 0))) * 1e-10
+    residual = mat.copy()
+    channels = []
+    for j in range(len(val) - 1, max(-1, len(val) - 13), -1):
+        if np.max(np.abs(residual)) <= tol:
+            break
+        v = vec[:, j]
+        if val[j] <= limit * limit:
+            break
+        scale = float(np.max(abs(v)))
+        spatial = (v @ mat) * scale
+        weights = v / scale
+        residual -= weights[:, None] * spatial
+        channels.append((spatial.reshape(delta.shape[1:]), weights))
+    if np.max(np.abs(residual)) > tol:
+        raise ValueError("Motion too complex for bounded corrective keys")
+    return channels
+
+
+def _key_link_motion(scene, obj, channels):
+    """Key only additive channels. Source interpolation, keys and modifiers stay intact."""
+    if obj.data.shape_keys is None:
+        obj.shape_key_add(name="Basis", from_mix=False)
+    keys = obj.data.shape_keys
+    basis = keys.reference_key
+    coords = np.empty((len(basis.data), 3), dtype=np.float32)
+    basis.data.foreach_get("co", coords.ravel())
+    paths = set()
+    for spatial, weights in channels:
+        key = obj.shape_key_add(name="Contact angle", from_mix=False)
+        key.relative_key = basis
+        key.slider_min = -1.0
+        key.slider_max = 1.0
+        key.data.foreach_set("co", np.ascontiguousarray(coords + spatial, dtype=np.float32).ravel())
+        if float(np.ptp(weights)) < 1e-9:
+            key.value = float(weights[0])
+            continue
+        for j, val in enumerate(weights):
+            key.value = float(val)
+            key.keyframe_insert(data_path="value", frame=scene.frame_start + j)
+        paths.add(key.path_from_id("value"))
+    if paths:
+        act = keys.animation_data.action
+        curves = (
+            [c for layer in act.layers for strip in layer.strips for bag in strip.channelbags for c in bag.fcurves]
+            if hasattr(act, "layers")
+            else act.fcurves
+        )
+        for curve in curves:
+            if curve.data_path in paths:
+                for point in curve.keyframe_points:
+                    point.interpolation = "LINEAR"
+    obj.data.update()
+
+
+def _linked_proposal(scene, graph, obj, others, evidence, weight):
+    scale = 1000 * scene.unit_settings.scale_length
+    cells = obj.data.shape_keys
+    if (
+        obj.type != "MESH"
+        or obj.data.users != 1
+        or obj.modifiers
+        or obj.show_only_shape_key
+        or (cells and not cells.use_relative)
+    ):
+        raise ValueError("Requires unshared additive mesh")
+    frames = range(scene.frame_start, scene.frame_end + 1)
+    scene.frame_set(frames.start)
+    surface = _Surface(obj, graph)
+    faces = surface.faces
+    links = _component_links(surface.xyz, faces)
+    if not links:
+        raise ValueError("No unique articulated pair")
+    full = _associated_vertices(surface.xyz, faces, links)
+    if len(frames) > 2000 or len(frames) * len(surface.xyz) > 8_000_000:
+        raise ValueError("Motion exceeds bake budget")
+    closing = not any(r["crossing"] for r in evidence)
+    target = evidence[0]["target"]
+    if closing and (len(evidence) != 1 or evidence[0]["bilateral_near"] != len(frames)):
+        raise ValueError("Insufficient evidence for continuous seating")
+    initial = None
+    min_angles = []
+    impacts = []
+    unresolved = 0
+    selected = {item["target"] for item in evidence}
+
+    def snapshot(f):
+        scene.frame_set(f)
+        raw = _Surface(obj, graph)
+        if raw.faces != faces or len(raw.xyz) != len(surface.xyz):
+            raise ValueError("Link topology changed")
+        points = raw.xyz * scale
+        axis, pins = _pin_model(points, links, faces)
+        pads = [_Surface.fragment(points, *link) for link in links]
+        obstacles = {}
+        for name in others:
+            p = _Surface(scene.objects[name], graph)
+            obstacles[name] = _Surface.fragment(scale * p.xyz, slice(None), p.faces)
+        return points, axis, pins, pads, obstacles
+
+    def hits(pads, obstacles):
+        return {(j, n) for j, p in enumerate(pads) for n, other in obstacles.items() if p.intersects(other)}
+
+    for f in frames:
+        pts, axis, pins, pads, obs = snapshot(f)
+        hit = hits(pads, obs)
+        impacts.append(hit)
+        if closing:
+            mat = np.asarray(obj.evaluated_get(graph).matrix_world)
+            local = (np.vstack([pts, obs[target].xyz]) - mat[:3, 3] * scale) @ np.linalg.inv(mat[:3, :3]).T
+            if initial is None:
+                initial = local.copy()
+                angles = [_close_turn(p, obs[target], pins[j], axis * (1 - 2 * j)) for j, p in enumerate(pads)]
+            elif (
+                initial.shape != local.shape or np.max(np.linalg.norm((initial - local) @ mat[:3, :3].T, axis=1)) > 0.02
+            ):
+                raise ValueError("Not a rigidly co-moving pair")
+            if hit:
+                raise ValueError("Resolve external crossings first")
+        else:
+            angles = [0.0, 0.0]
+            for j, p in enumerate(pads):
+                if not any((j, n) in hit for n in selected):
+                    continue
+                q = _clear_turn(p, [*obs.values(), pads[1 - j]], pins[j], axis * (2 * j - 1))
+                if q is None:
+                    unresolved += 1
+                else:
+                    angles[j] = q
+        min_angles.append(angles)
+    original = sum(bool(row) for row in impacts)
+    q = np.asarray(min_angles)
+    eligible = np.count_nonzero(np.any(q > 0, axis=1))
+    if not eligible or (not closing and eligible < 0.5 * original):
+        return dict(
+            changed=False,
+            reason="Insufficient local angular reach",
+            affected=original,
+            reachable=int(eligible),
+            unsolved_pad_frames=unresolved,
+        )
+    q = _limited_link_path(q, weight) * np.array([1.0, -1.0]) * (1 if closing else -1)
+    steps = np.abs(np.diff(q, axis=0))
+    if steps.size and steps.max() > 0.05:
+        raise ValueError("Abrupt link rotation")
+    delta = np.zeros((len(q), len(surface.xyz), 3))
+    remaining = 0
+    worst = 0.0
+    transforms = []
+    for i, f in enumerate(frames):
+        pts, axis, pins, pads, obs = snapshot(f)
+        moved = pts.copy()
+        for j, idx in enumerate(full):
+            moved[idx] = (pts[idx] - pins[j]) @ _turn(axis, q[i, j]).T + pins[j]
+        new = [_Surface.fragment(moved, *link) for link in links]
+        hit = hits(new, obs)
+        if not hit.issubset(impacts[i]) or new[0].intersects(new[1]):
+            raise ValueError("Side swap or new obstruction")
+        if hit:
+            remaining += 1
+        mat = np.asarray(obj.evaluated_get(graph).matrix_world)[:3, :3]
+        transforms.append(mat)
+        worst = max(worst, float(np.linalg.norm(moved - pts, axis=1).max()))
+        delta[i] = ((moved - pts) @ np.linalg.inv(mat).T) / scale
+    if not closing and remaining >= original:
+        raise ValueError("No reduction in external crossings")
+    tol = 0.0001 / (scale * max(np.linalg.norm(m, 2) for m in transforms))
+    channels = _shape_channels(delta, tol)
+    if not channels:
+        raise ValueError("No angular change required")
+    return dict(
+        changed=True,
+        kind="co-moving seat" if closing else "angular clearance",
+        new_keys=len(channels),
+        max_shift_mm=worst,
+        unsolved_pad_frames=unresolved,
+        before=original,
+        after=remaining,
+        control_radians=q.tolist(),
+    ), channels
+
+
+def _linked_geometry(scene, spec):
+    graph = bpy.context.evaluated_depsgraph_get()
+    groups = {n: i for i, g in enumerate(spec["groups"]) for n in g}
+    matches = spec["link_evidence"]
+    tools = {entry["tool"] for entry in matches}
+    if len(tools) != 1:
+        return {n: dict(changed=False, reason="Competing mechanisms") for n in tools}
+    name = next(iter(tools))
+    others = [n for n in groups if groups[n] != groups[name]]
+    obj = scene.objects[name]
+    try:
+        proposal = _linked_proposal(scene, graph, obj, others, matches, spec["continuity"])
+    except (ValueError, np.linalg.LinAlgError) as e:
+        return {name: dict(changed=False, reason=str(e))}
+    if isinstance(proposal, dict):
+        return {name: proposal}
+    result, channels = proposal
+    _key_link_motion(scene, obj, channels)
+    return {name: result}
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
     graph = bpy.context.evaluated_depsgraph_get()
     data = json.loads(request.read_text())
-    if "feedback" in data:
+    if "link_evidence" in data:
+        records = _linked_geometry(scene, data)
+    elif "feedback" in data:
         records = _apply_feedback(scene, data)
     elif "articulated" in data:
         records = _joint_repair(scene, data)
