@@ -13,7 +13,7 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader
 
-from .check import run_check4d
+from .check import compare_payload_motion, run_check4d
 from .config import DEFAULT_PROMPTS_DIR, HarnessConfig
 from .model import CompletionClient, encode_image_file_part, text_part
 from .observe import init_scene_reference
@@ -181,9 +181,29 @@ def run_episode(
     work_log_dir: Path,
     config: HarnessConfig | None = None,
     precomputed_ref_dir: Path | None = None,
+    motion_reference: dict[str, Any] | None = None,
+    motion_budget_mm: float | None = None,
 ) -> dict[str, Any]:
-    """Run one multi-turn monocular 4D reconstruction episode inside `sandbox`."""
+    """Run a monocular episode, optionally repairing a frozen manipulation.
+
+    During repair supply a trusted run_interaction_pass and an explicit displacement
+    budget. All revisions must preserve its actor groups, grasp roles and timing.
+    """
     cfg = config or HarnessConfig()
+    frozen_args = {}
+    if (motion_reference is None) != (motion_budget_mm is None):
+        raise ValueError("Supply the frozen interaction and motion budget together")
+    if motion_reference is not None:
+        if not cfg.verification.enabled:
+            raise ValueError("Frozen motion requires verification")
+        compare_payload_motion(motion_reference, motion_reference, limit_mm=motion_budget_mm)
+        if len(motion_reference.get("windows", [])) != len(motion_reference["grasp_roles"]):
+            raise ValueError("Supply observation windows for all frozen grasp roles")
+        frozen_args = dict(
+            motion_reference=motion_reference,
+            motion_budget_mm=motion_budget_mm,
+            interaction_substeps=motion_reference["substeps"],
+        )
     t_start = time.time()
     work_log_dir.mkdir(parents=True, exist_ok=True)
     frames_cache_dir = work_log_dir / "extracted_frames"
@@ -253,6 +273,15 @@ def run_episode(
             )
         )
 
+    if motion_reference is not None:
+        init_parts.append(
+            text_part(
+                f"[motion] Preserve the original motion within {motion_budget_mm:g} mm. "
+                "The original observation windows will be replayed. Keep the following groups and grasp roles "
+                "in their original order. "
+                + json.dumps({k: motion_reference[k] for k in ("actor_groups", "grasp_roles")})
+            )
+        )
     system_prompt = render_system_prompt(cfg)
     messages: list[dict[str, Any]] = [{"role": "user", "parts": init_parts}]
 
@@ -266,6 +295,7 @@ def run_episode(
     reviewed_blend_sha: str | None = None
     last_lock_passed = True
     last_grip_passed = True
+    last_motion_passed = motion_reference is None
     reviewed_roles: set[tuple[str, ...]] = set()
     missing_roles: list[tuple[str, ...]] = []
     last_check_summary: dict[str, Any] | None = None
@@ -353,6 +383,7 @@ def run_episode(
                 else:
                     checks_run += 1
                     reviewed_blend_sha = None
+                    last_motion_passed = motion_reference is None
                     try:
                         chk = run_check4d(
                             ws_output_blend,
@@ -362,10 +393,23 @@ def run_episode(
                             blender_bin=cfg.sandbox.blender_bin,
                             config=cfg.verification,
                             foreground_mode=cfg.perception.foreground_mode,
+                            **frozen_args,
                         )
                         lock_info = chk.get("entity_lock")
                         last_lock_passed = True if lock_info is None else bool(lock_info.get("passed"))
                         interaction = chk.get("interaction") or {}
+                        if motion_reference is not None:
+                            motion = interaction.get("frozen_motion") or {}
+                            trials = motion.get("replays") or {}
+                            last_motion_passed = (
+                                chk.get("blend_sha256") == blend_sha_now == motion.get("candidate_sha256")
+                                and motion.get("parent_sha256") == motion_reference["blend_sha256"]
+                                and motion.get("limit_mm") == motion_budget_mm
+                                and motion.get("passed") is True
+                                and motion.get("animation_passed") is True
+                                and "direct" in trials
+                                and all(t.get("complete") is True and t.get("passed") is True for t in trials.values())
+                            )
                         roles = {
                             (body, *sorted((a, b))) for body, a, b in interaction.get("grasp_roles", [])
                         }
@@ -387,6 +431,7 @@ def run_episode(
                             "interaction": chk.get("interaction"),
                             "group_coverage": chk.get("group_coverage"),
                             "missing_grasps": missing_roles,
+                            "frozen_motion_passed": last_motion_passed if motion_reference is not None else None,
                             "visual_audit": chk.get("visual_audit"),
                             "num_exceptions": len(chk.get("exceptions", [])),
                             "moving_groups": chk.get("moving_groups", []),
@@ -422,11 +467,18 @@ def run_episode(
                 )
             elif blend_sha_now is None:
                 feedback_parts.append(text_part("[gate] `/workspace/output/result.blend` has not been created yet."))
-            elif has_check and cfg.loop.require_verified_sha_for_done and reviewed_blend_sha != blend_sha_now:
+            elif has_check and (cfg.loop.require_verified_sha_for_done or frozen_args) and reviewed_blend_sha != blend_sha_now:
                 feedback_parts.append(text_part("[gate] Run ```check4d and review its report before replying `DONE`."))
             elif has_check and missing_roles:
                 feedback_parts.append(
                     text_part(f"[gate] Restore the missing grasp roles {missing_roles} and repeat check4d.")
+                )
+            elif not last_motion_passed:
+                feedback_parts.append(
+                    text_part(
+                        "[gate] The frozen motion check did not pass. Review every missing or drifting interval, "
+                        "preserve the original payload path and repeat check4d."
+                    )
                 )
             elif has_check and not last_grip_passed:
                 feedback_parts.append(

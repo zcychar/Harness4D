@@ -1610,6 +1610,8 @@ def _free_example(settle=0):
         reference_mm=target.tolist(),
         poses=[[dict(xyz=p.tolist())] for p in target / 100],
     )
+    if settle:
+        r["mount_test"] = {"status": "evaluated"}
     free = dict(context=True, settings=settings, records=[r], blend_sha256=after["blend_sha256"])
     return before, after, free
 
@@ -1667,3 +1669,51 @@ def test_free_trajectory_provenance_and_missing_data():
     replay["records"][0]["reference_mm"][-1][1] += 3.0
     with pytest.raises(ValueError, match="targets"):
         _compare_free_motion(a, b, replay, 10.0)
+
+
+def test_missing_span_cannot_turn_a_partial_motion_comparison_into_a_pass():
+    from harness4d.check import _compare_free_motion, _freeze_grasp_windows
+
+    a, b, replay = _free_example()
+    spec = replay["settings"]["contract"]
+    original = {"groups": spec["groups"], "grasps": spec["grasps"]}
+    assert _freeze_grasp_windows(original, a) == spec
+    assert "windows" not in original
+    with pytest.raises(ValueError, match="windows"):
+        _freeze_grasp_windows(spec | {"windows": [[5]]}, a)
+    with pytest.raises(ValueError, match="roles"):
+        _freeze_grasp_windows(spec | {"grasps": []}, a)
+    # The first interval is present in the animation but absent in the free replay.
+    spec["windows"] = a["windows"] = b["windows"] = [[1, 2, 4, 5, 6]]
+    replay["records"][0]["interval"] = 1
+    report = _compare_free_motion(a, b, replay, 6.0)
+    assert report["requested"] == 2 and report["within"] == report["evaluated"] == 1
+    assert report["missing"] == [[0, 0]] and not report["complete"] and not report["passed"]
+    replay["records"].append({"status": "unavailable", "grasp": 0, "interval": 0})
+    assert report == _compare_free_motion(a, b, replay, 6.0)
+    replay["records"][0]["status"] = "driver_mismatch"
+    assert not _compare_free_motion(a, b, replay, 6.0)["segments"][0]["driver_verified"]
+
+
+def test_only_requested_mount_intervals_define_mounted_coverage():
+    from harness4d.check import _compare_free_motion, _requested_motion_spans
+
+    a, b, replay = _free_example(4)
+    settings = replay["settings"]
+    settings["contract"]["windows"] = a["windows"] = b["windows"] = [[1, 2, 4, 5, 6]]
+    replay["records"][0]["interval"] = 1
+    settings["mount"]["intervals"] = [[0, 1]]
+    report = _compare_free_motion(a, b, replay, 6.0)
+    assert report["passed"] and report["complete"] and report["requested"] == 1
+    replay["records"][0]["status"] = "driver_mismatch"
+    assert _compare_free_motion(a, b, replay, 6.0)["passed"]
+    replay["records"][0].pop("mount_test")
+    assert not _compare_free_motion(a, b, replay, 6.0)["passed"]
+    for intervals in ([], [[1, 2]], [[0, 1], [0, 1]], [[False, 1]], [[0, 0]]):
+        settings["mount"]["intervals"] = intervals
+        with pytest.raises(ValueError):
+            _compare_free_motion(a, b, replay, 6.0)
+    assert _requested_motion_spans([[1, 3, 4], [], [3]], None) == ({(0, 0), (0, 1), (2, 0)}, [1])
+    for invalid in ([[2, 2]], [[3, 1]], [[True]], [[3.5]]):
+        with pytest.raises(ValueError):
+            _requested_motion_spans(invalid, None)

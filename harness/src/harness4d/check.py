@@ -445,7 +445,8 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
             lines.append(
                 f"- Frozen payload motion compared with {motion['parent_sha256']}. "
                 f"World and relative displacement limit {motion['limit_mm']:.3f} mm. "
-                f"Within budget: {motion['passed']}. This checks animated centers, not free-body dynamics."
+                f"Animation within budget: {motion.get('animation_passed', motion['passed'])}. "
+                f"Combined motion check: {motion['passed']}."
             )
             for key, track in motion["tracks"].items():
                 lines.append(
@@ -457,8 +458,14 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                 lines.append(
                     f"- Free load under {driver} drive against the frozen animation, "
                     f"{trial['within']}/{trial['evaluated']} measured segments within budget. "
+                    f"Coverage: {trial['evaluated']}/{trial.get('requested', trial['evaluated'])} requested segments. "
                     f"Only common instants at {trial['shared_hz']:g} Hz are compared."
                 )
+                if trial.get("missing") or trial.get("unobserved"):
+                    lines.append(
+                        f"- Missing (grasp, interval) measurements: {trial['missing'][:8]}. "
+                        f"Unobserved grasps: {trial['unobserved'][:8]}. Partial evidence cannot certify the motion."
+                    )
                 for row in trial["segments"][:8]:
                     lines.append(
                         f"  - {row['actor']} at frames {row['span']}. Peak world error "
@@ -871,6 +878,8 @@ def run_check4d(
             contract = {"groups": groups}
     if motion_reference is not None and not (contract and contract.get("grasps")):
         raise ValueError("Frozen motion comparison requires explicit grasp roles")
+    if motion_reference is not None:
+        contract = _freeze_grasp_windows(contract, motion_reference)
     replay = None
     if contract is not None:
         replay = run_interaction_pass(
@@ -1021,6 +1030,44 @@ def compare_payload_motion(parent: dict, candidate: dict, *, limit_mm: float) ->
     )
 
 
+def _freeze_grasp_windows(contract, reference):
+    """Pin the observation clock without restoring missing roles on behalf of an editor."""
+    if contract.get("groups") != reference.get("actor_groups") or contract.get("grasps") != reference.get("grasp_roles"):
+        raise ValueError("Preserve the frozen groups and grasp roles in their original order")
+    windows = reference.get("windows")
+    if not isinstance(windows, list) or len(windows) != len(contract["grasps"]):
+        raise ValueError("Missing frozen grasp windows")
+    if "windows" in contract and contract["windows"] != windows:
+        raise ValueError("Edited grasp windows conflict with the frozen motion")
+    return {**contract, "windows": windows}
+
+
+def _requested_motion_spans(windows, mount):
+    """Count every observed run, even if the simulator omitted an unsupported segment."""
+    required = set()
+    unobserved = []
+    for index, frames in enumerate(windows):
+        if any(type(t) is not int for t in frames) or sorted(set(frames)) != frames:
+            raise ValueError("Expected sorted unique integer grasp windows")
+        if not frames:
+            unobserved.append(index)
+            continue
+        count = 1 + sum(b != a + 1 for a, b in zip(frames, frames[1:]))
+        required.update((index, slot) for slot in range(count))
+    if mount is None:
+        return required, unobserved
+    requested = mount.get("intervals")
+    if not requested or any(
+        not isinstance(row, (list, tuple)) or len(row) != 2 or any(type(n) is not int for n in row)
+        for row in requested
+    ):
+        raise ValueError("Missing or malformed mount intervals")
+    subset = {tuple(row) for row in requested}
+    if len(subset) != len(requested) or not subset <= required:
+        raise ValueError("Invalid or repeated mount intervals")
+    return subset, []
+
+
 def _compare_free_motion(parent, candidate, report, limit_mm):
     """Compare measured centers to a validated parent on the intersection of the two sample grids.
 
@@ -1047,6 +1094,7 @@ def _compare_free_motion(parent, candidate, report, limit_mm):
         raise ValueError("Incompatible free replay clock")
     shared = math.gcd(div, sub)
     origin = parent["start"]
+    required, unobserved = _requested_motion_spans(contract["windows"], cfg.get("mount"))
     rows = []
     seen = set()
     for r in report["records"]:
@@ -1055,7 +1103,12 @@ def _compare_free_motion(parent, candidate, report, limit_mm):
                 raise ValueError("Missing free motion trace")
             continue
         index, slot = r["grasp"], r["interval"]
-        if (index, slot) in seen or not 0 <= index < len(contract["grasps"]):
+        if (
+            type(index) is not int
+            or type(slot) is not int
+            or (index, slot) in seen
+            or (index, slot) not in required
+        ):
             raise ValueError("Invalid free replay segment")
         seen.add((index, slot))
         frames = np.asarray(contract["windows"][index])
@@ -1093,10 +1146,15 @@ def _compare_free_motion(parent, candidate, report, limit_mm):
         error = observed[take] - (original[ix] - original[first])
         world = np.linalg.norm(error + edited[first] - original[first], axis=1)
         relative = np.linalg.norm(error, axis=1)
+        # In the mounted experiment the moving drives are commanded. The
+        # passive fingers can deviate. Their direct tracking result stays separate.
+        driver = r.get("mount_test", {}) if "mount" in cfg else r
         rows.append(
             dict(
                 actor=name,
                 grasp=index,
+                interval=slot,
+                driver_verified=driver.get("status") == "evaluated",
                 span=[start, end],
                 samples=len(take),
                 tracking_peak_mm=float(np.linalg.norm(observed[take] - reference[take], axis=1).max()),
@@ -1108,12 +1166,19 @@ def _compare_free_motion(parent, candidate, report, limit_mm):
             )
         )
     within = sum(r["within_budget"] for r in rows)
+    missing = sorted(required - seen)
+    complete = not (missing or unobserved) and bool(required)
+    accepted = complete and within == len(rows) and all(r["driver_verified"] for r in rows)
     return dict(
         shared_hz=shared * fps,
         evaluated=len(rows),
+        requested=len(required),
+        missing=[list(pair) for pair in missing],
+        unobserved=unobserved,
+        complete=complete,
         within=within,
         segments=rows,
-        passed=(within == len(rows)) if rows else None,
+        passed=accepted if rows else None,
     )
 
 

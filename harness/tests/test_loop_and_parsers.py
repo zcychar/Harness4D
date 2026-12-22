@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import cv2
 import numpy as np
+import pytest
 
 from harness4d.config import EventSamplingConfig, HarnessConfig
 from harness4d.loop import parse_frames_request, parse_track4d_request, render_system_prompt, run_episode
@@ -134,3 +136,58 @@ def test_episode_enforces_sha256_and_entity_lock_gates(tmp_path: Path) -> None:
     assert meta["checks_run"] == 2
     assert meta["frames_seen"] == 6
     assert meta["turns"] == 4
+
+
+def test_frozen_repair_must_keep_target_and_evidence(tmp_path: Path) -> None:
+    video = tmp_path / "video.mp4"
+    _make_video(video)
+    workspace = LocalSandbox(tmp_path / "work", video_path=video)
+    groups = [["x"], ["p", "q"]]
+    roles = [["x", "p", "q"]]
+    parent = dict(
+        actor_groups=groups, grasp_roles=roles, start=1, substeps=2, samples=3, fps=6,
+        windows=[[1, 2]], blend_sha256="a" * 64,
+        payload_motion={"x": dict(stable=True, topology="closed", vertices=5, centers_mm=[[0, 0, 0]] * 3)},
+    )
+    opts = HarnessConfig()
+    cfg = replace(
+        opts, loop=replace(opts.loop, require_verified_sha_for_done=False, max_turns=14),
+        perception=replace(
+            opts.perception, prefer_gpu=False, event_sampling=EventSamplingConfig(base_frames=4, extra_frames=2)
+        ),
+    )
+    failures = ["partial", "changed", "old", "missing", "drift", "ok"]
+    client = MockClient(
+        [msg for s in failures for msg in (f"```bash\nprintf {s} > /workspace/output/result.blend\n```", "DONE")]
+    )
+
+    def inspect(blend, _, **kw):
+        assert kw["motion_reference"] == parent and kw["motion_budget_mm"] == 2 and kw["interaction_substeps"] == 2
+        phase = blend.read_text()
+        digest = hashlib.sha256(blend.read_bytes()).hexdigest()
+        f = dict(
+            parent_sha256="b" * 64 if phase == "changed" else parent["blend_sha256"],
+            candidate_sha256="c" * 64 if phase == "old" else digest,
+            limit_mm=2, animation_passed=phase != "drift", passed=True,
+            replays={"direct": dict(passed=True, complete=phase != "partial")},
+        )
+        data = {"grasp_roles": roles}
+        if phase != "missing":
+            data["frozen_motion"] = f
+        return dict(report_md="Report", blend_sha256=digest, interaction=data, status="clean")
+
+    args = dict(
+        scene_name="episode", video_path=video, sandbox=workspace, client=client, work_log_dir=tmp_path / "out",
+        motion_reference=parent,
+    )
+    with pytest.raises(ValueError, match="together"):
+        run_episode(**args, config=cfg)
+    off = replace(cfg, verification=replace(cfg.verification, enabled=False))
+    with pytest.raises(ValueError, match="verification"):
+        run_episode(**args, config=off, motion_budget_mm=2)
+    with patch("harness4d.loop.run_check4d", side_effect=inspect):
+        meta = run_episode(**args, config=cfg, motion_budget_mm=2)
+    assert meta["done"] and meta["turns"] == 12 and meta["checks_run"] == 6
+    assert meta["last_check_summary"]["frozen_motion_passed"]
+    history = (tmp_path / "out" / "conversation_slim.json").read_text()
+    assert history.count("frozen motion check did not pass") == 5
