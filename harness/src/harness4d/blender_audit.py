@@ -2190,10 +2190,11 @@ def _seating_normal(surface, direction, up, low):
 
 def _align_link_faces(body, pads, sides, pin, up, close, group, scale):
     """Plan limited, opposed adjustments. The gap is inside the combined 0.30 mm margins."""
+    # Keep load-bearing contact near mid-height without obstructing initial supports.
     poses = {n: np.eye(4) for n in group}
     top = (body.xyz @ up).max()
     height = np.ptp(body.xyz @ up)
-    dz = top - 0.62 * height - min((p.xyz @ up).min() for p in pads)
+    dz = top - 0.42 * height - min((p.xyz @ up).min() for p in pads)
     if abs(dz) > 0.65 * height:
         raise ValueError("Pin shift outside stroke")
     normals = []
@@ -2207,7 +2208,7 @@ def _align_link_faces(body, pads, sides, pin, up, close, group, scale):
         xyz = (pad.xyz - pin) @ rot.T + pin
         off = up * dz
         spacing = ((xyz + off) @ normal).min() - (body.xyz @ normal).max()
-        delta = 0.25 / scale - spacing
+        delta = 0.24 / scale - spacing
         if abs(delta) > 0.08 * np.ptp(body.xyz @ close):
             raise ValueError("Axle displacement outside fit tolerance")
         for name in link:
@@ -2286,6 +2287,8 @@ def _stage_grip(scene, spec):
     schedule = {}
     for i, (grip, windows) in enumerate(zip(spec["grasps"], spec["windows"], strict=True)):
         row = {"changed": False, "spans": [], "rejected": []}
+        if spec["align"]:
+            row.update(clearance_mm=0.24, depth_fraction=0.42)
         records[str(i)] = row
         if not windows or i not in spec["held"]:
             row["rejected"].append("No verified static pinch")
@@ -2344,6 +2347,60 @@ def _smooth_floor(minimum):
         if change < 1.0e-9:
             break
     return np.pad(np.maximum(x, rhs), 2)
+
+
+def _opening_reach(points, faces, other, normal, side, up, margin):
+    """Project whole triangles clipped to the neighbour's lateral and vertical extent."""
+    basis = np.stack((normal, side, up), axis=1)
+    bounds = other @ basis
+    lo, hi = bounds.min(0) - margin, bounds.max(0) + margin
+    tri = (points @ basis)[np.asarray(faces)]
+    keep = np.all((tri.max(1)[:, 1:] >= lo[1:]) & (tri.min(1)[:, 1:] <= hi[1:]), axis=1)
+    outer = -np.inf
+    for polygon in tri[keep]:
+        ring = list(polygon)
+        for dim, sign, limit in ((1, 1, lo[1]), (1, -1, hi[1]), (2, 1, lo[2]), (2, -1, hi[2])):
+            if not ring:
+                break
+            clipped = []
+            a = ring[-1]
+            for b in ring:
+                before = sign * (a[dim] - limit) >= 0
+                after = sign * (b[dim] - limit) >= 0
+                if before != after:
+                    clipped.append(a + (b - a) * ((limit - a[dim]) / (b[dim] - a[dim])))
+                if after:
+                    clipped.append(b)
+                a = b
+            ring = clipped
+        if ring:
+            outer = max(outer, max(p[0] for p in ring))
+    return outer
+
+
+def _opening_displacement(names, rows, bounds, eps):
+    """Closest feasible static placement subject to linear gaps and per-body budgets."""
+    pos = {n: np.zeros(3) for n in names}
+    if not rows:
+        return pos
+    # Dykstra projections prevent accumulated movement when early gaps are superseded.
+    residual = np.zeros(len(rows))
+    balls = {n: np.zeros(3) for n in names}
+    for _ in range(256):
+        old = {n: v.copy() for n, v in pos.items()}
+        for i, (a, b, axis, minimum) in enumerate(rows):
+            extra = max(0.0, residual[i] + (minimum - (pos[b] - pos[a]) @ axis) * 0.5)
+            delta = (extra - residual[i]) * axis
+            pos[a] -= delta
+            pos[b] += delta
+            residual[i] = extra
+        for n in names:
+            v = pos[n] + balls[n]
+            pos[n] = v * min(1.0, bounds[n] / max(1e-15, np.linalg.norm(v)))
+            balls[n] = v - pos[n]
+        if max(np.linalg.norm(pos[n] - old[n]) for n in names) < eps:
+            break
+    return pos
 
 
 def _free_space_tracks(scene, spec):
@@ -2415,31 +2472,13 @@ def _free_space_tracks(scene, spec):
                         for tool in tools:
                             if not tool.intersects(obstacle):
                                 continue
-                            z = (tool.xyz @ up) <= (obstacle.xyz @ up).max() + 0.001 / units
-                            if not z.any():
-                                continue
-                            x = tool.xyz[z]
-                            if (x @ side).max() < (obstacle.xyz @ side).min() or (x @ side).min() > (
-                                obstacle.xyz @ side
-                            ).max():
-                                continue
-                            required = (x @ normal).max() - edge + 0.00075 / units
+                            reach = _opening_reach(
+                                tool.xyz, tool.faces, obstacle.xyz, normal, side, up, 0.00075 / units
+                            )
+                            required = reach - edge + 0.00075 / units
                             if required > 0:
                                 constraints.append((body, key, normal, required))
-        # Simultaneous row projections, shared minimum displacement across both ends.
-        for _ in range(50):
-            for left, right, axis, need in constraints:
-                d = max(0.0, need - (shift[right] - shift[left]) @ axis) * 0.5
-                shift[left] -= d * axis
-                shift[right] += d * axis
-        if any(np.linalg.norm(shift[n]) > bound[n] for n in payloads):
-            return {
-                "space": dict(
-                    changed=False,
-                    reason="Required displacement too large",
-                    mm={n: float(np.linalg.norm(shift[n]) * scale) for n in payloads},
-                )
-            }
+        shift = _opening_displacement(payloads, constraints, bound, 1e-9 / units)
         if any((shift[right] - shift[left]) @ axis < need - 1.0e-6 / units for left, right, axis, need in constraints):
             return {"space": dict(changed=False, reason="Incompatible resting positions")}
         for body, a, b, lo, hi in spans:

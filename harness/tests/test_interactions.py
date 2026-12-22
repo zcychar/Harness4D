@@ -328,3 +328,34 @@ def test_transfer_requires_separate_parent_audit(tmp_path):
         with pytest.raises(ValueError, match="separately audited"):
             prepare_contact_geometry(p, tmp_path, dict(groups=[["a"], ["b"]]), **kwarg)
     assert p.read_bytes() == b"parent"
+
+
+def test_opening_includes_edges_above_obstruction_and_budget():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    tree.body = [
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {"_opening_displacement", "_opening_reach"}
+    ]
+    ns = {"np": np}
+    exec(compile(tree, str(f), "exec"), ns)
+    pts = np.array([[0.0, 0.0, -1.0], [2.0, 0.0, 1.0], [1.0, -1.0, 0.0]])
+    slab = np.array([[0.0, -0.5, -0.1], [2.0, 0.5, 0.1]])
+    val = ns["_opening_reach"](pts, [[0, 1, 2]], slab, *np.eye(3), 0.0)
+    assert val == pytest.approx(1.1)
+    assert ns["_opening_reach"](pts, [[0, 1, 2]], slab + np.array([0, 5, 0]), *np.eye(3), 0.0) == -np.inf
+    axis = np.array([1.0, 0.0, 0.0])
+    rows = [("A", "B", axis, 0.012), ("C", "B", axis, 0.014)]
+    limits = {"A": 0.008, "B": 0.007, "C": 0.008}
+    res = ns["_opening_displacement"](limits, rows, limits, 1.0e-12)
+    for a, b, n, t in rows:
+        assert (res[b] - res[a]) @ n >= t - 1.0e-8
+    for n in limits:
+        assert np.linalg.norm(res[n]) <= limits[n] + 1e-10
+    reversed_res = ns["_opening_displacement"](limits, rows[::-1], limits, 1.0e-12)
+    for n in limits:
+        assert np.allclose(res[n], reversed_res[n])
