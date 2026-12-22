@@ -36,6 +36,43 @@ def test_contact_evidence_is_counted_once_per_instant_and_clock():
     assert group_coverage(groups, None, [], source="hierarchy")["replay_groups"] == 0
 
 
+def test_native_review_covers_unseen_episodes_and_preserves_between_frame_alerts():
+    from harness4d.check import contact_review_frames
+
+    data = dict(
+        samples=21,
+        substeps=4,
+        start=17,
+        events=[
+            [0, [["a", "b"]]],
+            [1, [["a", "b"]]],
+            [4, [["b", "a"]]],
+            [7, [["c", "d"]]],
+            [8, [["d", "c"], ["a", "b"]]],
+            [9, [["d", "c"]]],
+            [15, [["a", "b"]]],
+            [16, [["b", "a"]]],
+            [19, [["a", "c"]]],
+        ],
+    )
+    result = contact_review_frames(data, [17, 22], budget=1)
+    assert result["unseen"] == 4 and result["remaining"] == 2
+    assert result["suggestions"] == [dict(frame=19, pairs=[["a", "b"], ["c", "d"]])]
+    assert result["between"] == [dict(pair=["a", "c"], ticks=[19, 19], frame=21.75)]
+    assert result == contact_review_frames(dict(data, events=data["events"][::-1]), [22, 17], budget=1)
+    covered = contact_review_frames(data, list(range(17, 23)))
+    assert not covered["suggestions"] and covered["between_count"] == 1
+    assert not contact_review_frames(data, [], budget=0)["suggestions"]
+    assert not contact_review_frames(dict(data, custom_clock=True), [17])["suggestions"]
+    for opts in (dict(budget=True), dict(budget=-1)):
+        with pytest.raises(ValueError):
+            contact_review_frames(data, [], **opts)
+    with pytest.raises(ValueError):
+        contact_review_frames(data, [23])
+    with pytest.raises(ValueError):
+        contact_review_frames(dict(data, events=[[-1, [["a", "b"]]]]), [])
+
+
 def test_explicit_plane_counts_unique_ticks_and_preserves_units():
     import ast
     from pathlib import Path

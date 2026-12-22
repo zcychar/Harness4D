@@ -475,6 +475,16 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                 f"- Surface crossing `{a}` / `{b}` on {item['native']} native frames, "
                 f"{item['samples']} samples. Longest uninterrupted run {item['longest_frames']}.{warning}"
             )
+        review = info.get("review_times", {})
+        if review.get("suggestions") or review.get("between"):
+            lines.append(
+                "- Inspect these additional times for pair crossings outside the standard review samples. "
+                "Confirm the contact in multiple views. Surface alarms alone do not establish penetration depth."
+            )
+            for event in review["suggestions"]:
+                lines.append(f"  - Frame {event['frame']} with mesh pairs {event['pairs'][:5]}.")
+            for event in review["between"]:
+                lines.append(f"  - Between frames only, inspect {event['frame']:.4f} with {event['pair']}.")
         sweep = info.get("swept")
         if sweep:
             lines.append(
@@ -864,6 +874,7 @@ def run_check4d(
         if replay["blend_sha256"] != blend_sha:
             raise RuntimeError("Scene changed during verification")
         info = summarize_interactions(replay)
+        info["review_times"] = contact_review_frames(replay, raw_check.get("sampled_frames", []))
         if motion_reference is not None:
             info["frozen_motion"] = compare_payload_motion(motion_reference, replay, limit_mm=motion_budget_mm)
         if contract.get("grasps"):
@@ -1462,6 +1473,70 @@ def _pair_history(data: dict[str, Any]) -> list[dict[str, Any]]:
             )
         )
     return sorted(results, key=lambda r: (-r["samples"], r["pair"]))
+
+
+def contact_review_frames(replay, sampled_frames, *, budget=8):
+    """Suggest native frames for visual review of previously unseen pair events.
+
+    Count each consecutive episode once. A surface alarm need not imply a solid overlap.
+    Subframe-only events are reported separately and never silently rounded to a native frame.
+    """
+    if type(budget) is not int or budget < 0:
+        raise ValueError("Review budget must be a nonnegative integer")
+    if replay.get("custom_clock"):
+        return dict(reason="Nonuniform replay clock", suggestions=[], between=[])
+    n, origin, div = replay["samples"], replay["start"], replay["substeps"]
+    if any(type(x) is not int for x in (n, origin, div)) or n < 1 or div < 1 or (n - 1) % div:
+        raise ValueError("Invalid contact clock")
+    known = set()
+    for frame in sampled_frames:
+        if type(frame) is not int or not 0 <= (frame - origin) * div < n:
+            raise ValueError("Reference frame outside the replay")
+        known.add((frame - origin) * div)
+    by_pair = {}
+    for tick, names in replay["events"]:
+        if type(tick) is not int or not 0 <= tick < n:
+            raise ValueError("Contact outside the replay")
+        for a, b in names:
+            by_pair.setdefault(tuple(sorted((a, b))), set()).add(tick)
+    covered = {pair for pair, samples in by_pair.items() if known.intersection(samples)}
+    choices = {}
+    between = []
+    todo = set()
+    for pair, samples in sorted(by_pair.items()):
+        ticks = sorted(samples)
+        start = ticks[0]
+        for t, next_t in zip(ticks, ticks[1:] + [n + 1], strict=True):
+            if next_t == t + 1:
+                continue
+            lo = start + (-start) % div
+            when = range(lo, t + 1, div)
+            if lo > t:
+                between.append(dict(pair=list(pair), ticks=[start, t], frame=origin + ((start + t) // 2) / div))
+            elif known.isdisjoint(when):
+                entry = (pair, start, t)
+                todo.add(entry)
+                for j in when:
+                    choices.setdefault(j, set()).add(entry)
+            start = next_t
+    proposed = []
+    missing = len(todo)
+    while todo and len(proposed) < budget:
+        # Favor new pairs, then cover as many episodes as possible. Prefer their interiors.
+        def rank(t):
+            pending = choices[t] & todo
+            unseen = sum(pair not in covered for pair, _, _ in pending)
+            margin = sum(min(t - lo, hi - t) / (hi - lo + 1) for _, lo, hi in sorted(pending))
+            return unseen, len(pending), margin, -t
+
+        t = max(choices, key=rank)
+        hits = choices[t] & todo
+        proposed.append(dict(frame=origin + t // div, pairs=[list(pair) for pair, _, _ in sorted(hits)]))
+        covered.update(pair for pair, _, _ in hits)
+        todo.difference_update(hits)
+    return dict(
+        unseen=missing, remaining=len(todo), suggestions=proposed, between_count=len(between), between=between[:budget]
+    )
 
 
 def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
