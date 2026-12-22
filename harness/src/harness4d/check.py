@@ -348,6 +348,18 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                 "Repair pad clearance and timing before accepting motion driven by animation.",
             ]
         )
+        if motion := info.get("frozen_motion"):
+            lines.append(
+                f"- Frozen payload motion compared with {motion['parent_sha256']}. "
+                f"World and relative displacement limit {motion['limit_mm']:.3f} mm. "
+                f"Within budget: {motion['passed']}. This checks animated centers, not free-body dynamics."
+            )
+            for key, track in motion["tracks"].items():
+                lines.append(
+                    f"- {key}: peak world offset {track['world_peak_mm']:.3f} mm, "
+                    f"peak displacement change {track['relative_peak_mm']:.3f} mm at "
+                    f"frame {track['relative_peak_frame']:.3f}, RMS change {track['relative_rms_mm']:.3f} mm."
+                )
         owners = {name: key for key, names in groups.items() for name in names}
         for item in info.get("pair_history", [])[:5]:
             a, b = item["pair"]
@@ -534,9 +546,17 @@ def run_check4d(
     interaction_contract: dict[str, Any] | None = None,
     interaction_substeps: int = 4,
     rotation_audit: bool = False,
+    motion_reference: dict[str, Any] | None = None,
+    motion_budget_mm: float | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Execute headless `blender_audit.py` and write `report.json`, `report.md`, and `review_4d_sheet.jpg`."""
+    """Audit a scene. Optionally limit payload edits against a trusted interaction replay.
+
+    Supply the original run_interaction_pass result and an explicit distance budget
+    together. The reference stays external to the candidate scene and its contract.
+    """
+    if (motion_reference is None) != (motion_budget_mm is None):
+        raise ValueError("Supply both the frozen motion and a distance budget")
     vcfg = config or VerificationConfig()
     b_path = Path(blend_path)
     if not b_path.is_file():
@@ -681,6 +701,8 @@ def run_check4d(
         groups = list(raw_check.get("entity_groups", {}).values())
         if len(groups) >= 2:
             contract = {"groups": groups}
+    if motion_reference is not None and not (contract and contract.get("grasps")):
+        raise ValueError("Frozen motion comparison requires explicit grasp roles")
     if contract is not None:
         replay = run_interaction_pass(
             b_path,
@@ -694,6 +716,8 @@ def run_check4d(
         if replay["blend_sha256"] != blend_sha:
             raise RuntimeError("Scene changed during verification")
         info = summarize_interactions(replay)
+        if motion_reference is not None:
+            info["frozen_motion"] = compare_payload_motion(motion_reference, replay, limit_mm=motion_budget_mm)
         if contract.get("grasps"):
             # Replay the same windows as the subframe audit. No ground plane
             # is fabricated unless a support level is explicitly supplied.
@@ -725,6 +749,7 @@ def run_check4d(
             (info.get("swept") and (info["swept"]["flagged"] or info["swept"]["unknown"]))
             or info["crossings"]
             or info["internal_conflict"]
+            or not info.get("frozen_motion", {}).get("passed", True)
             or (rotation_audit and not info["rotation"]["clear"])
             or info["paired"] < info["expected"]
             or info["unobserved"]
@@ -739,6 +764,74 @@ def run_check4d(
     (o_dir / "report.json").write_text(json.dumps(raw_check, indent=2), encoding="utf-8")
     raw_check["report_md"] = report_md
     return raw_check
+
+
+def compare_payload_motion(parent: dict, candidate: dict, *, limit_mm: float) -> dict:
+    """Check absolute placement and change in displacement on the same physical clock.
+
+    This is a guard against editing away a hard motion. The reference is an
+    animation, not ground truth. Both traces must use the same vertex sampling.
+    """
+    if (
+        isinstance(limit_mm, bool)
+        or not isinstance(limit_mm, (int, float))
+        or not np.isfinite(limit_mm)
+        or limit_mm < 0
+    ):
+        raise ValueError("Use a finite nonnegative distance limit")
+    for field in ("start", "samples", "substeps", "fps", "actor_groups", "grasp_roles"):
+        if field not in parent or parent[field] != candidate.get(field):
+            raise ValueError(f"Changed or missing motion metadata: {field}")
+    n, sub, rate = parent["samples"], parent["substeps"], parent["fps"]
+    if (
+        any(type(v) is not int for v in [parent["start"], n, sub])
+        or n < 2
+        or sub < 1
+        or (n - 1) % sub
+        or not isinstance(rate, (float, int))
+        or not np.isfinite(rate)
+        or rate <= 0
+    ):
+        raise ValueError("Invalid motion clock")
+    names = {r[0] for r in parent["grasp_roles"]}
+    for data in (parent, candidate):
+        digest = data.get("blend_sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError("Missing scene provenance")
+        if not names or set(data.get("payload_motion", {})) != names:
+            raise ValueError("Missing payload trajectories")
+    tracks = {}
+    for name in sorted(names):
+        a, b = (row["payload_motion"][name] for row in (parent, candidate))
+        if (
+            a.get("stable") is not True
+            or b.get("stable") is not True
+            or not a.get("topology")
+            or a.get("vertices", 0) < 3
+            or a["vertices"] != b.get("vertices")
+            or a["topology"] != b.get("topology")
+        ):
+            raise ValueError(f"Unmatched payload topology on {name}")
+        x, y = (np.asarray(row.get("centers_mm"), float) for row in (a, b))
+        if any(p.shape != (n, 3) or not np.isfinite(p).all() for p in (x, y)):
+            raise ValueError(f"Incomplete motion trace on {name}")
+        diff = y - x
+        world = np.linalg.norm(diff, axis=1)
+        relative = np.linalg.norm(diff - diff[0], axis=1)
+        tracks[name] = dict(
+            world_peak_mm=float(world.max()),
+            relative_peak_mm=float(relative.max()),
+            relative_peak_frame=float(parent["start"] + relative.argmax() / sub),
+            relative_rms_mm=float(np.sqrt(np.mean(relative**2))),
+            within_budget=bool(max(world.max(), relative.max()) <= limit_mm),
+        )
+    return dict(
+        parent_sha256=parent["blend_sha256"],
+        candidate_sha256=candidate["blend_sha256"],
+        limit_mm=float(limit_mm),
+        tracks=tracks,
+        passed=all(r["within_budget"] for r in tracks.values()),
+    )
 
 
 def align_source_motion(source_rgb: np.ndarray, rendered_rgb: np.ndarray, start: int, end: int) -> list[float]:

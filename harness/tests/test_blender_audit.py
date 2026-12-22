@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from harness4d.check import run_check4d, run_interaction_pass, summarize_interactions
+from harness4d.check import compare_payload_motion, run_check4d, run_interaction_pass, summarize_interactions
 from harness4d.config import PACKAGE_ROOT, resolve_runtime_paths
 
 PATHS = resolve_runtime_paths()
@@ -66,6 +66,8 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
     )
     spec = dict(groups=[["target"], ["a", "b"]], grasps=[["target", "a", "b"]], windows=[[]])
     data = run_interaction_pass(path, tmp_path / "audit", spec, substeps=2, rotation_audit=True)
+    assert len(data["payload_motion"]["target"]["centers_mm"]) == 3
+    assert compare_payload_motion(data, data, limit_mm=0.0)["passed"]
     summary = summarize_interactions(data)
     assert data["pad_intersections"] == [dict(pair=["a", "b"], ticks=[1])]
     assert summary["internal_conflict"] and not summary["crossings"]

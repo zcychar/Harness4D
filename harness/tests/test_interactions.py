@@ -4,6 +4,56 @@ import pytest
 from harness4d.check import align_source_motion, run_interaction_pass, summarize_interactions
 
 
+def test_frozen_motion_reports_path_cost_even_if_new_target_is_followed():
+    from harness4d.check import compare_payload_motion, run_check4d
+
+    def replay(centers):
+        track = dict(stable=True, topology="triangles", vertices=3, centers_mm=centers)
+        return dict(
+            start=-1,
+            substeps=2,
+            samples=3,
+            fps=30.0,
+            actor_groups=[["load"], ["a", "b"]],
+            grasp_roles=[["load", "a", "b"]],
+            blend_sha256="e" * 64,
+            payload_motion={"load": track},
+        )
+
+    initial = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [6.0, 0.0, 0.0]])
+    original = replay(initial)
+    revised = replay(initial + np.array([[0.0, 0.0, -2.0], [0.0, 0.0, 2.0], [0.0, 0.0, -2.0]]))
+    result = compare_payload_motion(original, revised, limit_mm=3.0)
+    assert not result["passed"]
+    t = result["tracks"]["load"]
+    assert t["world_peak_mm"] == 2 and t["relative_peak_mm"] == 4
+    assert t["relative_rms_mm"] == pytest.approx(4 / np.sqrt(3)) and t["relative_peak_frame"] == -0.5
+    assert compare_payload_motion(original, revised, limit_mm=4.0)["passed"]
+    assert not compare_payload_motion(original, replay(initial + 4.0), limit_mm=3.0)["passed"]
+    for candidate in (
+        replay(initial[:-1]),
+        replay(initial + np.nan),
+        original | {"start": 1},
+        original | {"grasp_roles": []},
+        original | {"fps": 24.0},
+        original | {"blend_sha256": None},
+        original | {"payload_motion": {}},
+        original | {"actor_groups": []},
+    ):
+        with pytest.raises(ValueError):
+            compare_payload_motion(original, candidate, limit_mm=4.0)
+    for field, value in [("stable", False), ("topology", "mismatch"), ("vertices", 6)]:
+        r = replay(initial)
+        r["payload_motion"]["load"][field] = value
+        with pytest.raises(ValueError, match="topology"):
+            compare_payload_motion(original, r, limit_mm=4.0)
+    for value in [np.nan, -1.0, np.inf, False, None]:
+        with pytest.raises(ValueError, match="distance"):
+            compare_payload_motion(original, original, limit_mm=value)
+    with pytest.raises(ValueError, match="both"):
+        run_check4d("absent.blend", ".", motion_reference=original)
+
+
 def test_contact_feedback_needs_witness_and_preserves_entry():
     from harness4d.check import _contact_feedback
 

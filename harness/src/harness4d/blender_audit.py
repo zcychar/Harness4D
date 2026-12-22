@@ -17,6 +17,7 @@ Implements universal, zero-dataset-heuristic solid mechanics checks across `[fra
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sys
@@ -2432,9 +2433,20 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep, rotation_
     declared = {n for g in grips for n in g}
     # The inter-assembly test intentionally omits pairs installed on the same carrier.
     internal = {tuple(sorted((a, b))): [] for _, a, b in grips if group[a] == group[b]}
+    # Preserve the authored motion separately from any later free-body trace.
+    fps = float(scene.render.fps / scene.render.fps_base)
+    paths = {name: dict(centers_mm=[], stable=True) for name, _, _ in grips}
     for j in range((end - start) * substeps + 1):
         t = start + j / substeps
         meshes = surfaces(t)
+        for name, track in paths.items():
+            obj = meshes[name]
+            topology = hashlib.sha256(np.ascontiguousarray(obj.faces, dtype="<i4").tobytes()).hexdigest()
+            if not j:
+                track.update(vertices=len(obj.xyz), topology=topology)
+            if track["vertices"] != len(obj.xyz) or track["topology"] != topology:
+                track["stable"] = False
+            track["centers_mm"].append((obj.center * (units * 1000)).tolist())
         hits = crossing(meshes)
         for (a, b), ticks in internal.items():
             if meshes[a].intersects(meshes[b]):
@@ -2539,6 +2551,8 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep, rotation_
         samples=(end - start) * substeps + 1,
         substeps=substeps,
         start=start,
+        fps=fps,
+        payload_motion=paths,
         crossings=len(events),
         topology_changes=ccd.unknown if ccd else [],
         path_error=path_error,
