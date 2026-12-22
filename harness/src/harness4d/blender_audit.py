@@ -1499,7 +1499,107 @@ def _run_probes(snapshots, grips, windows, scene, graph, units):
     return tests
 
 
-def _hold_probe(snapshot, units, sequence=None, trace=None, *, rate=48, support=None):
+def _install_mounts(actors, names, groups, drives):
+    """Drive hidden kinematic mounts. Only the two visible fingers are constrained."""
+    owner = {n: i for i, g in enumerate(groups) for n in g}
+    assert owner[names[1]] == owner[names[2]] != owner[names[0]]
+    # Keep both fingers in contact with the payload, each other, and the external scene.
+    # Other parts of their original assembly follow their source motion.
+    for j, actor in enumerate(actors):
+        if j in (1, 2):
+            layers = (1,)
+        elif owner[names[j]] == owner[names[1]]:
+            layers = (0,)
+        else:
+            layers = (0, 1)
+        actor.rigid_body.collision_collections = tuple(i in layers for i in range(20))
+    for j in (1, 2):
+        finger = actors[j]
+        bpy.ops.mesh.primitive_cube_add(size=0.001, location=finger.location.copy())
+        drive = bpy.context.object
+        drive.rotation_mode = "QUATERNION"
+        drive.animation_data_create()
+        drive.animation_data.action = finger.animation_data.action
+        if hasattr(drive.animation_data, "action_slot"):
+            drive.animation_data.action_slot = finger.animation_data.action_slot
+        finger.animation_data_clear()
+        bpy.ops.rigidbody.object_add()
+        control = drive.rigid_body
+        control.type = "PASSIVE"
+        control.kinematic = True
+        control.collision_shape = "BOX"
+        control.collision_collections = tuple(i == 19 for i in range(20))
+        control.use_margin = True
+        control.collision_margin = 0.0
+        rb = finger.rigid_body
+        rb.type = "ACTIVE"
+        rb.kinematic = False
+        rb.use_deactivation = False
+        rb.mass = 0.12
+        rb.linear_damping = 0.0
+        rb.angular_damping = 0.0
+        bpy.ops.object.empty_add(type="PLAIN_AXES", location=finger.location.copy())
+        joint = bpy.context.object
+        bpy.ops.rigidbody.constraint_add()
+        link = joint.rigid_body_constraint
+        link.type = "FIXED"
+        link.object1 = drive
+        link.object2 = finger
+        link.disable_collisions = True
+        drives.append(drive)
+
+
+def _read_poses(objects):
+    transforms = []
+    for actor in objects:
+        mat = actor.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world
+        transforms.append(dict(xyz=list(mat.translation), quat=list(mat.to_quaternion())))
+    return transforms
+
+
+def _mount_path(path, meta, low, units):
+    """Inverse one-step response of a moving anchor plus tangential slip feedback."""
+    rate = meta["rate"]
+    frame = 1000 * units
+    pts = np.array([[v[0] for v in row] for row in path]) * frame
+    command = pts.copy()
+    if low is not None:
+        ratio = rate / 960
+        for t in range(1, len(path)):
+            command[t, 1:3] = (pts[t, 1:3] + ratio * command[t - 1, 1:3]) / (1 + ratio)
+        # Calibrate only on the independent low-frequency arm, never on test residuals.
+        if low["mount_test"]["on_time"] and low["max_drift_mm"] < 6.0:
+            pos = np.asarray([[v["xyz"] for v in row] for row in low["poses"]]) * 100
+            ctrl = np.asarray([[v["xyz"] for v in row] for row in low["controls"]]) * 100
+            err = np.asarray(low["reference_mm"]) - pos[:, 0] + np.mean(pos[:, 1:3] - ctrl, axis=1)
+            start = low["first"]
+            slip = err[start:]
+            normal = ctrl[start:, 1] - ctrl[start:, 0]
+            length = np.linalg.norm(normal, axis=1, keepdims=True)
+            if min(length[:, 0]) < 1.0e-6:
+                raise ValueError("Coincident attachment centers")
+            normal /= length
+            slip = slip - (slip * normal).sum(1)[:, None] * normal
+            if len(slip) > 2048:
+                raise ValueError("Calibration horizon too long")
+            D = np.diff(np.eye(len(slip)), n=2, axis=0)
+            signal = np.linalg.solve(np.eye(len(slip)) + 9.0 * D.T @ D, slip)
+            signal *= np.minimum(1.0, 3.0 / np.maximum(np.linalg.norm(signal, axis=1, keepdims=True), 1e-6))
+            times = (np.arange(len(path)) - meta["first"]) / rate
+            grid = np.arange(len(slip)) / low["rate"]
+            if abs(grid[-1] - times[-1]) > 1e-6:
+                raise ValueError("Calibration duration mismatch")
+            interp = np.stack([np.interp(times, grid, y) for y in signal.T], axis=1)
+            gain = np.clip((times + 0.08) / 0.08, 0.0, 1.0)
+            gain = gain**2 * (3 - 2 * gain)
+            command[:, 1:3] += (gain[:, None] * interp)[:, None, :]
+    return [
+        [((command[j, b] / frame if low is not None and b in (1, 2) else p), q) for b, (p, q) in enumerate(step)]
+        for j, step in enumerate(path)
+    ]
+
+
+def _hold_probe(snapshot, units, sequence=None, trace=None, *, rate=48, support=None, mount=None):
     """Isolated gravity test, no payload driver, optional explicit initial support, no stabilizer."""
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
@@ -1551,6 +1651,9 @@ def _hold_probe(snapshot, units, sequence=None, trace=None, *, rate=48, support=
             obj.location = (center - origin) * scale
             obj.rotation_quaternion = (1, 0, 0, 0)
         actors.append(obj)
+    drives = []
+    if mount is not None:
+        _install_mounts(actors, mount["names"], mount["groups"], drives)
     if support is not None:
         pos = (np.array([origin[0], origin[1], support]) - origin) * scale
         pos[2] -= 0.05
@@ -1563,6 +1666,8 @@ def _hold_probe(snapshot, units, sequence=None, trace=None, *, rate=48, support=
         slab.rigid_body.type = "PASSIVE"
         slab.rigid_body.collision_shape = "BOX"
         slab.rigid_body.friction = 0.8
+        if mount is not None:
+            slab.rigid_body.collision_collections = tuple(i in (0, 1) for i in range(20))
         slab.rigid_body.use_margin = True
         slab.rigid_body.collision_margin = 0.0015
     positions = []
@@ -1570,13 +1675,11 @@ def _hold_probe(snapshot, units, sequence=None, trace=None, *, rate=48, support=
     for frame in range(1, steps + 2):
         scene.frame_set(frame)
         obj = actors[0].evaluated_get(bpy.context.evaluated_depsgraph_get())
+        if mount is not None:
+            mount["controls"].append(_read_poses(drives))
         positions.append(np.array(obj.matrix_world.translation))
         if trace is not None:
-            transforms = []
-            for actor in actors:
-                mat = actor.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world
-                transforms.append(dict(xyz=list(mat.translation), quat=list(mat.to_quaternion())))
-            trace.append(transforms)
+            trace.append(_read_poses(actors))
     reference = positions[0] if sequence is None else np.array([(p[0][0] - origin) * scale for p in sequence])
     drift = np.linalg.norm(np.array(positions) - reference, axis=1) * 100
     return dict(
@@ -1708,6 +1811,7 @@ def _pickup_replay(scene, data):
     if not np.allclose(_unit(-np.array(scene.gravity)), [0, 0, 1], atol=1.0e-4):
         raise ValueError("Only Z-up scenes supported")
     population = sum(contract["groups"], [])
+    route = data.get("mount")
     jobs = []
     records = []
     for i, (names, frames) in enumerate(zip(contract["grasps"], contract["windows"], strict=True)):
@@ -1719,6 +1823,9 @@ def _pickup_replay(scene, data):
         for j, span in enumerate(np.split(frames, np.flatnonzero(np.diff(frames) != 1) + 1)):
             row = dict(grasp=i, interval=j, start=int(span[0]), end=int(span[-1]))
             records.append(row)
+            if route is not None and [i, j] not in route["intervals"]:
+                row.update(status="ineligible", reason="No observed supported closure for these two links")
+                continue
             try:
                 job = _pickup_record(scene, graph, names, span, population, data)
             except ValueError as exc:
@@ -1727,7 +1834,26 @@ def _pickup_replay(scene, data):
                 jobs.append((row, job))
     for row, (meta, state, path, support) in jobs:
         trace = []
-        _hold_probe(state, units, path, trace, rate=meta["rate"], support=support)
+        mount = None
+        commands = path
+        if route is not None:
+            mount = dict(names=meta["roles"], groups=contract["groups"], controls=[])
+            low = route.get("calibration")
+            if low is not None:
+                item = next(
+                    (r for r in low if r["grasp"] == row["grasp"] and r.get("interval") == row["interval"]), None
+                )
+                if not item or not item.get("controls"):
+                    row.update(status="unavailable", reason="No calibration trace")
+                    continue
+                low = item
+            # Establish the joints at rest. Retain every extra step in the contact audit.
+            path = [path[0]] * 4 + path
+            meta["first"] += 4
+            meta["peak"] += 4
+            row["settling"] = 4
+            commands = _mount_path(path, meta, low, units)
+        _hold_probe(state, units, commands, trace, rate=meta["rate"], support=support, mount=mount)
         points = np.array([[p[0] for p in step] for step in path])
         target = (points - points[0, 0]) * (1000 * units)
         actual = np.array([[pose["xyz"] for pose in step] for step in trace]) * 100
@@ -1735,6 +1861,22 @@ def _pickup_replay(scene, data):
         rot = np.array([[np.array(mathutils.Quaternion(p["quat"]).to_matrix()) for p in step] for step in trace])
         summary = _pickup_metrics(target, actual, ref, rot, meta["first"], meta["peak"])
         row.update(meta, **summary)
+        if mount is not None:
+            ctrl = mount["controls"]
+            programmed = np.array([[p[0] for p in step] for step in commands])
+            programmed = (programmed - programmed[0, 0]) * (1000 * units)
+            # Separately report commanded mount accuracy and actual finger tracking.
+            mount_pos = actual.copy()
+            mount_rot = rot.copy()
+            mount_pos[:, 1:3] = 100 * np.array([[p["xyz"] for p in step] for step in ctrl])
+            mount_rot[:, 1:3] = np.array(
+                [[np.asarray(mathutils.Quaternion(p["quat"]).to_matrix()) for p in step] for step in ctrl]
+            )
+            row.update(
+                controls=ctrl,
+                mount_offsets=(programmed[:, 1:3] - target[:, 1:3]).tolist(),
+                mount_test=_pickup_metrics(programmed, mount_pos, ref, mount_rot, meta["first"], meta["peak"]),
+            )
         if data["trace"]:
             row.update(poses=trace, reference_mm=target[:, 0].tolist())
         if data.get("audit_volume"):

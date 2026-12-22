@@ -595,6 +595,51 @@ def test_seating_needs_closing_before_motion_not_only_an_initial_gap():
     assert not _seat_timing(r, p, rot, near)["both_before_lift"]
 
 
+def test_mount_route_needs_a_supported_closing_pair_regardless_of_end_error():
+    from harness4d.check import _mount_windows, _sustained_seat
+
+    timing = dict(open_start=True, both_before_lift=True, paired_at_peak=True, carry_both=10, carry_samples=10)
+    contract = dict(groups=[["load"], ["a", "b"]], grasps=[["load", "a", "b"]])
+    r = dict(status="evaluated", grasp=0, interval=1, contact_volume=dict(seating=timing), passed=False)
+    free = dict(settings=dict(contract=contract), records=[r])
+    assert _mount_windows(free) == [[0, 1]]
+    assert _sustained_seat(timing)
+    timing["paired_at_peak"] = False
+    assert not _sustained_seat(timing)
+    r["passed"] = True
+    assert _mount_windows(free) == [[0, 1]]
+    timing["both_before_lift"] = False
+    assert not _mount_windows(free)
+    timing["both_before_lift"] = True
+    contract["groups"] = [["load"], ["a"], ["b"]]
+    assert not _mount_windows(free)
+
+
+def test_mount_check_does_not_ignore_the_driven_link_environment(monkeypatch):
+    import harness4d.check as check
+
+    good = dict(complete=True, poses_above=[], peak_mm3=0)
+    timing = dict(both_before_lift=True, paired_at_peak=True, carry_both=9, carry_samples=10)
+    calls = []
+
+    def fake(part, limit):
+        calls.append(part["roles"])
+        return dict(good, poses_above=[2], peak_mm3=22) if part["roles"][0] == "a" else good
+
+    monkeypatch.setattr(check, "_pickup_overlap", fake)
+    row = dict(
+        roles=["x", "a", "b", "c", "d"],
+        contact_surfaces=[{}] * 5,
+        poses=[[{}] * 5 for _ in range(4)],
+        first=0,
+        contact_volume=dict(good, seating=timing),
+        mount_test=dict(passed=True),
+    )
+    result = check._mount_audit(row, dict(groups=[["x"], ["a", "b", "c"], ["d"]]), 10.0)
+    assert calls == [["a", "b", "d"], ["b", "a", "d"]]
+    assert result["above"] == 1 and not result["controlled"]
+
+
 def test_unlabelled_links_need_unique_pair_and_temporal_evidence():
     import ast
     from itertools import combinations

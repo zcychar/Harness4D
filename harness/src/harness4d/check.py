@@ -397,6 +397,24 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                 lines.append(
                     "Inspect the closing stroke, the opposing surfaces and the support before accepting this action."
                 )
+        mount = info.get("mounted")
+        if mount and mount["eligible"]:
+            lines.extend(
+                [
+                    "### Supplemental drive test",
+                    f"- Both fingers are dynamic. Moving mounts actuate the fingers only. "
+                    f"Tracked load with bilateral proximity and sampled volume checks: {mount['controlled']}/{mount['eligible']}. "
+                    f"Finger animation tracking: {mount['direct']}/{mount['eligible']}.",
+                    "- Use these results to diagnose actuation. They do not override direct replay or the continuous sweep.",
+                ]
+            )
+            for r in mount["segments"][:8]:
+                lines.append(
+                    f"- Grip {r['grasp']} frames {r['span']}. Peak load error {r['drift_mm']:.3f} mm, "
+                    f"finger error {r['finger_error_mm']:.3f} mm, drive error {r['drive_error_mm']:.5f} mm. "
+                    f"Volume limit exceeded on {r['above']}/{r['samples']} observations. "
+                    f"Full geometric coverage: {r['complete']}."
+                )
     excs = raw_check.get("exceptions", [])
     if excs:
         lines.append("## Physical Exceptions (Top 6)")
@@ -665,6 +683,10 @@ def run_check4d(
             if free["blend_sha256"] != blend_sha:
                 raise RuntimeError("Scene changed before the free-motion probe")
             info["pickup"] = _summarize_pickup(free)
+            if volume:
+                info["mounted"] = validate_mounted_pickup(
+                    b_path, o_dir / "mounted", free, blender_bin=paths.blender_bin, timeout=effective_timeout
+                )
         raw_check["interaction"] = info
         if (
             (info.get("swept") and (info["swept"]["flagged"] or info["swept"]["unknown"]))
@@ -962,7 +984,11 @@ def _summarize_pickup(report):
             pickup=r.get("seated_pickup"),
         )
         if s:
-            d.update(paired=[s["carry_both"], s["carry_samples"]], lead_ms=s["lead_ms"])
+            d.update(
+                paired=[s["carry_both"], s["carry_samples"]],
+                lead_ms=s["lead_ms"],
+                paired_at_peak=s.get("paired_at_peak"),
+            )
         if v.get("measured_pairs"):
             culprit = max(v["pairs"], key=lambda t: t["peak_mm3"])
             d["overlap"] = [v["above"], v["samples"]]
@@ -980,6 +1006,8 @@ def _summarize_pickup(report):
             d["result"] = "penetration during free motion"
         elif not r["passed"]:
             d["result"] = "load missed target"
+        elif d["pickup"] and not _sustained_seat(s):
+            d["result"] = "initial pickup only, check both surfaces during transport"
         else:
             d["result"] = "pickup verified" if d["pickup"] else "transfer only, no pickup observed"
         # Missing optional host software is not a scene defect that an agent can fix.
@@ -995,6 +1023,16 @@ def _summarize_pickup(report):
         transfers=sum(bool(d.get("transfer")) for d in rows),
         blocked=blocked,
         segments=rows,
+    )
+
+
+def _sustained_seat(s):
+    return bool(
+        s
+        and s.get("both_before_lift")
+        and s.get("paired_at_peak")
+        and s.get("carry_samples")
+        and s.get("carry_both", 0) >= 0.9 * s["carry_samples"]
     )
 
 
@@ -1046,7 +1084,7 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     poses = row["poses"]
     names = list(row["roles"])
     parts = row["contact_surfaces"]
-    if not poses or len(parts) != len(names) or len(names) < 3:
+    if not poses or len(parts) != len(names) or len(names) < (3 if "reference_mm" in row else 2):
         raise ValueError("Incomplete replay")
     pos = 100 * np.asarray([[p["xyz"] for p in step] for step in poses], dtype=np.float64)
     q = np.asarray([[p["quat"] for p in step] for step in poses], dtype=np.float64)
@@ -1176,6 +1214,128 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     )
 
 
+def _mount_windows(free):
+    """Use only a recorded open, closing approach. Never route on pose accuracy."""
+    contract = free["settings"]["contract"]
+    groups = {name: i for i, g in enumerate(contract["groups"]) for name in g}
+    result = []
+    for row in free["records"]:
+        timing = row.get("contact_volume", {}).get("seating") or {}
+        if row["status"] != "evaluated" or not timing.get("open_start") or not timing.get("both_before_lift"):
+            continue
+        _, p, q = contract["grasps"][row["grasp"]]
+        if groups[p] == groups[q]:
+            result.append([row["grasp"], row["interval"]])
+    return result
+
+
+def _mount_audit(row, contract, limit):
+    """Check both active fingers against each other and all external parts, including supports."""
+    group = {n: i for i, g in enumerate(contract["groups"]) for n in g}
+    roles = row["roles"]
+    hit = set()
+    stats = []
+    for j in (1, 2):
+        ids = [j, 3 - j] + [i for i, n in enumerate(roles) if i >= 3 and group[n] != group[roles[j]]]
+        part = dict(
+            roles=[roles[i] for i in ids],
+            poses=[[step[i] for i in ids] for step in row["poses"]],
+            contact_surfaces=[row["contact_surfaces"][i] for i in ids],
+            first=row["first"],
+        )
+        if "support_box" in row:
+            part["support_box"] = row["support_box"]
+        v = _pickup_overlap(part, limit)
+        hit.update(v["poses_above"])
+        stats.append(v)
+    payload = row["contact_volume"]
+    timing = payload["seating"]
+    complete = payload["complete"] and all(t["complete"] for t in stats)
+    summary = dict(
+        links=stats,
+        complete=complete,
+        above=len(hit | set(payload["poses_above"])),
+        peak_mm3=max(t["peak_mm3"] or 0.0 for t in [payload, *stats]) if complete else None,
+        controlled=None,
+    )
+    if complete and timing is not None:
+        summary["controlled"] = bool(row["mount_test"]["passed"] and summary["above"] == 0 and _sustained_seat(timing))
+    return summary
+
+
+def validate_mounted_pickup(blend_path, out_dir, free, *, blender_bin=None, timeout=600.0):
+    """Additional simulation, never a substitute for direct finger tracking.
+
+    The drives move independent 120 g fingers via fixed joints. The 60 g load
+    has no constraint. Four extra samples precede the original commands.
+    Estimate tangential slip at 48 Hz and reassess at 240 Hz. A positive
+    controlled result requires accurate drive execution, load tracking,
+    bilateral proximity and no sampled excess volume on load or links.
+    Direct finger errors against the original animation stay in each record.
+    """
+    path = Path(blend_path).resolve()
+    settings = free["settings"]
+    sha = free["blend_sha256"]
+    if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+        raise ValueError("Stale initial pickup check")
+    if not settings["context"] or settings["rate"] != 240 or settings.get("overlap_limit_mm3") is None:
+        raise ValueError("Require full-environment contact audit")
+    checks = _mount_windows(free)
+    if not checks:
+        return dict(eligible=0, evaluated=0, controlled=0, direct=0, segments=[])
+    root = Path(out_dir)
+    proposal = dict(intervals=checks)
+    for rate in (48, 240):
+        record = validate_pickup(
+            path,
+            root / str(rate),
+            settings["contract"],
+            rate=rate,
+            floor_z=settings.get("floor"),
+            context=True,
+            trace=True,
+            overlap_limit_mm3=settings["overlap_limit_mm3"] if rate == 240 else None,
+            blender_bin=blender_bin,
+            timeout=timeout,
+            _mount=proposal,
+        )
+        if record["blend_sha256"] != sha:
+            raise RuntimeError("Parent changed between controller passes")
+        if rate == 48:
+            proposal["calibration"] = record["records"]
+    segments = []
+    for r in record["records"]:
+        if not r.get("mount_test"):
+            continue
+        status = r["mount_audit"]
+        segments.append(
+            dict(
+                grasp=r["grasp"],
+                span=[r["start"], r["end"]],
+                controlled=status["controlled"],
+                direct=r["passed"],
+                finger_error_mm=r["driver_error_mm"],
+                finger_error_deg=r["driver_error_deg"],
+                drive_error_mm=r["mount_test"]["driver_error_mm"],
+                drive_error_deg=r["mount_test"]["driver_error_deg"],
+                drift_mm=r["max_drift_mm"],
+                angle_deg=r["max_angle_deg"],
+                above=status["above"],
+                peak_mm3=status["peak_mm3"],
+                samples=r["contact_volume"]["samples"],
+                complete=status["complete"],
+                seating=r["contact_volume"]["seating"],
+            )
+        )
+    return dict(
+        eligible=len(checks),
+        evaluated=len(segments),
+        controlled=sum(bool(s["controlled"]) for s in segments),
+        direct=sum(bool(s["direct"]) for s in segments),
+        segments=segments,
+    )
+
+
 def validate_pickup(
     blend_path: str | Path,
     out_dir: str | Path,
@@ -1188,6 +1348,7 @@ def validate_pickup(
     overlap_limit_mm3: float | None = None,
     blender_bin: str | None = None,
     timeout: float = 600.0,
+    _mount: dict | None = None,
 ) -> dict[str, Any]:
     """Replay each supported grasp from before contact on a free payload.
 
@@ -1243,6 +1404,10 @@ def validate_pickup(
         audit_volume=volume,
         overlap_limit_mm3=overlap_limit_mm3,
     )
+    if _mount is not None:
+        if not context or not trace or not _mount.get("intervals"):
+            raise ValueError("Require full mounted replay context and trace")
+        cfg["mount"] = _mount
     exe = resolve_runtime_paths(blender_bin).blender_bin
     with tempfile.TemporaryDirectory(dir=root) as temp:
         work = Path(temp)
@@ -1277,6 +1442,8 @@ def validate_pickup(
                 if "contact_surfaces" in row:
                     stats = _pickup_overlap(row, overlap_limit_mm3)
                     row["contact_volume"] = stats
+                    if _mount is not None:
+                        row["mount_audit"] = _mount_audit(row, contract, overlap_limit_mm3)
                     if context and stats["complete"] and row["status"] == "evaluated":
                         row["verified_transport"] = bool(row["passed"] and stats["clear"])
                         if row["started_open"]:
@@ -1288,6 +1455,10 @@ def validate_pickup(
                     if not trace:
                         row.pop("poses")
                         row.pop("reference_mm")
+        if _mount is not None:
+            cfg["mount"] = dict(
+                intervals=_mount["intervals"], finger_mass_kg=0.12, initial_settle=4, calibrated=rate == 240
+            )
         cfg["trace"] = trace
         result.update(blend_sha256=digest, settings=cfg, threads=1)
         report.write_text(json.dumps(result, allow_nan=False))
