@@ -2355,7 +2355,41 @@ def _link_evidence(history):
     return result
 
 
-def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
+class _NativePaths:
+    """Collect original, evaluated meshes for the optional curved-path check."""
+
+    def __init__(self, length):
+        self.length = length
+        self.error = "No interval" if length < 2 else None
+        self.points = {}
+        self.faces = {}
+
+    def add(self, frame, meshes, scale):
+        if self.error:
+            return
+        if frame == 0:
+            if sum(len(m.xyz) for m in meshes.values()) * self.length > 8_000_000:
+                self.error = "Motion exceeds the trajectory budget"
+                return
+            for name, m in meshes.items():
+                self.points[name] = np.empty((self.length, *m.xyz.shape), dtype=float)
+                self.faces[name] = m.faces
+        for name, m in meshes.items():
+            if self.points[name].shape[1:] != m.xyz.shape or not m.faces or self.faces[name] != m.faces:
+                self.error = f"Missing triangles or topology change on {name} at index {frame}"
+                return
+            self.points[name][frame] = m.xyz * scale
+
+    def save(self, out_dir):
+        if self.error:
+            return self.error
+        for i, name in enumerate(self.points):
+            np.savez(out_dir / f"native_{i}.npz", name=name, points=self.points[name], faces=self.faces[name])
+        self.points.clear()
+        return None
+
+
+def _replay(scene, contract, out_dir, substeps, propose, clock, sweep, rotation_audit=False):
     groups = contract["groups"]
     grips = contract.get("grasps", [])
     group = {n: i for i, g in enumerate(groups) for n in g}
@@ -2392,6 +2426,7 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
     corrections = {}
     prev = {}
     ccd = _SweepBuffer(out_dir, group, pairs) if sweep else None
+    native = _NativePaths(end - start + 1) if rotation_audit else None
     pending = [[] for _ in grips]
     routers, history = {}, {}
     declared = {n for g in grips for n in g}
@@ -2406,6 +2441,8 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
                 ticks.append(j)
         if ccd:
             ccd.add(j, meshes, hits)
+        if native and j % substeps == 0:
+            native.add(j // substeps, meshes, units * 1000)
         if hits:
             events.append([j, hits])
         if j == 0:
@@ -2444,6 +2481,7 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
                         candidates[key] = (distance, _pad_offset(body, pad, peer, measure, tolerance))
     if ccd:
         ccd.flush()
+    path_error = native.save(out_dir) if native else None
     # Snapshot driver trajectories before changing the action in proposal mode.
     fixed = []
     if propose:
@@ -2503,6 +2541,7 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
         start=start,
         crossings=len(events),
         topology_changes=ccd.unknown if ccd else [],
+        path_error=path_error,
         events=events,
         linked_surfaces=_link_evidence(history),
         invalid_links=[name for name, rec in history.items() if not rec["valid"]],

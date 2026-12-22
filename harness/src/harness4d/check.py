@@ -364,6 +364,17 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
             )
         else:
             lines.append("- No continuous sweep backend. Sampled results only.")
+        rotation = info.get("rotation")
+        if rotation:
+            if rotation.get("unknown"):
+                lines.append(f"- Rotation model unavailable: {rotation['unknown']}.")
+            else:
+                lines.append(
+                    f"- Co-rotating model on native endpoints: {rotation['flagged']}/{rotation['intervals']} flagged intervals. "
+                    f"Degenerate faces omitted: {rotation['partial']}. First witnesses or unresolved intervals: "
+                    f"{rotation['alerts'][:3]}. Times are offsets from frame {info['start']}. "
+                    "This checks a proposed interpolation only. Inspect Blender subframes independently."
+                )
         if info.get("invalid_links"):
             lines.append(f"- Internal links unresolved after topology changes: {info['invalid_links'][:5]}.")
         for pair in info.get("pad_intersections", []):
@@ -522,6 +533,7 @@ def run_check4d(
     audit_visual: bool | None = None,
     interaction_contract: dict[str, Any] | None = None,
     interaction_substeps: int = 4,
+    rotation_audit: bool = False,
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Execute headless `blender_audit.py` and write `report.json`, `report.md`, and `review_4d_sheet.jpg`."""
@@ -675,6 +687,7 @@ def run_check4d(
             o_dir / "interactions",
             contract,
             substeps=interaction_substeps,
+            rotation_audit=rotation_audit,
             blender_bin=paths.blender_bin,
             timeout=effective_timeout,
         )
@@ -712,6 +725,7 @@ def run_check4d(
             (info.get("swept") and (info["swept"]["flagged"] or info["swept"]["unknown"]))
             or info["crossings"]
             or info["internal_conflict"]
+            or (rotation_audit and not info["rotation"]["clear"])
             or info["paired"] < info["expected"]
             or info["unobserved"]
             or info["held"] < len(info["probes"])
@@ -981,6 +995,18 @@ def _swept_audit(directory: Path, sampled: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _verify_native(directory, groups, error):
+    if error:
+        return dict(clear=False, unknown=error)
+    x, f = {}, {}
+    for i, name in enumerate(n for g in groups for n in g):
+        with np.load(directory / f"native_{i}.npz", allow_pickle=False) as data:
+            if name != data["name"].item():
+                raise ValueError("Mismatched motion records")
+            x[name], f[name] = data["points"], data["faces"]
+    return audit_surface_motion(x, f, groups)
+
+
 def run_interaction_pass(
     blend_path: str | Path,
     out_dir: str | Path,
@@ -990,11 +1016,14 @@ def run_interaction_pass(
     substeps: int = 4,
     propose: bool = False,
     clock: list[float] | None = None,
+    rotation_audit: bool = False,
     timeout: float = 180.0,
 ) -> dict[str, Any]:
     """Run dense geometric replay and native free-body checks in an isolated Blender process.
 
     A proposal is always a separate file. Its measurements must be obtained with a second pass.
+    With rotation_audit, also check co-rotation between native frames on fixed
+    topology. This alternative interpolation never supersedes the sampled sweep.
     """
     root = Path(out_dir).resolve()
     root.mkdir(exist_ok=True, parents=True)
@@ -1005,6 +1034,7 @@ def run_interaction_pass(
         raise ValueError("Use a separate output directory")
     sweep = importlib.util.find_spec("ipctk") is not None
     settings = dict(contract=contract, substeps=substeps, propose=propose, clock=clock, sweep=sweep)
+    settings["rotation_audit"] = rotation_audit and sweep
     with tempfile.TemporaryDirectory(dir=root) as temp:
         scratch = Path(temp)
         config = scratch / "replay_request.json"
@@ -1040,6 +1070,10 @@ def run_interaction_pass(
         result["custom_clock"] = clock is not None
         if sweep:
             result["swept"] = _swept_audit(scratch, result)
+        if rotation_audit:
+            result["rotation"] = _verify_native(
+                scratch, contract["groups"], result.get("path_error") if sweep else "Missing ipctk backend"
+            )
         if propose:
             (scratch / "result.blend").replace(root / "result.blend")
         config.replace(root / "replay_request.json")
@@ -1089,6 +1123,7 @@ def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
         internal_conflict=internal_conflict,
         pad_intersections=pads,
         swept=data.get("swept"),
+        rotation=data.get("rotation"),
         samples=data["samples"],
         crossings=data["crossings"],
         first_events=data["events"][:3],

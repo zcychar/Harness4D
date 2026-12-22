@@ -65,10 +65,14 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
         check=True,
     )
     spec = dict(groups=[["target"], ["a", "b"]], grasps=[["target", "a", "b"]], windows=[[]])
-    data = run_interaction_pass(path, tmp_path / "audit", spec, substeps=2)
+    data = run_interaction_pass(path, tmp_path / "audit", spec, substeps=2, rotation_audit=True)
     summary = summarize_interactions(data)
     assert data["pad_intersections"] == [dict(pair=["a", "b"], ticks=[1])]
     assert summary["internal_conflict"] and not summary["crossings"]
+    if data.get("swept"):
+        assert data["rotation"]["clear"] and data["rotation"]["intervals"] == 1
+    else:
+        assert not data["rotation"]["clear"] and "Missing ipctk" in data["rotation"]["unknown"]
 
 
 @pytest.mark.blender

@@ -1158,3 +1158,41 @@ def test_rotating_surface_needs_a_curvature_bound_and_initial_check():
         audit_surface_motion(poses, triangles | dict(b=f + 2), groups)
     with pytest.raises(ValueError, match="disjoint"):
         audit_surface_motion(poses, triangles, [["a"], ["a", "b"]])
+
+
+def test_native_curve_replay_rejects_changed_or_stale_geometry(tmp_path):
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import harness4d.check as check
+
+    src = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(src.read_text())
+    tree.body = [r for r in tree.body if isinstance(r, ast.ClassDef) and r.name == "_NativePaths"]
+    ns = dict(np=np)
+    exec(compile(tree, str(src), "exec"), ns)
+    capture = ns["_NativePaths"]
+    groups = [["fixed"], ["moving"]]
+    f = [[0, 1, 2]]
+    p = np.eye(3)
+    fixed = SimpleNamespace(xyz=p, faces=f)
+    moving = SimpleNamespace(xyz=p + [0, 0, 4], faces=f)
+    meshes = dict(fixed=fixed, moving=moving)
+    broken = capture(2)
+    broken.add(0, meshes, 10)
+    moving.faces = [[0, 2, 1]]
+    broken.add(1, meshes, 10)
+    err = check._verify_native(tmp_path, groups, broken.save(tmp_path))
+    assert not err["clear"] and "topology change" in err["unknown"]
+    moving.faces = f
+    record = capture(2)
+    for j in range(2):
+        record.add(j, meshes, 10.0)
+    assert record.save(tmp_path) is None
+    with np.load(tmp_path / "native_0.npz") as rec:
+        assert np.allclose(rec["points"][1], p * 10)
+    with pytest.raises(ValueError, match="Mismatched"):
+        check._verify_native(tmp_path, groups[::-1], None)
+    pytest.importorskip("ipctk")
+    assert check._verify_native(tmp_path, groups, None)["clear"]
