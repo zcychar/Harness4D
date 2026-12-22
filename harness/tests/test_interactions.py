@@ -484,3 +484,45 @@ def test_coaxial_feature_needs_two_complete_aligned_rings():
     assert pin(xy[:-8], z[:-8]) is None
     assert pin(xy, z * 0) is None
     assert pin(xy, np.arange(len(z))) is None
+
+
+def test_free_body_overlap_threshold_units_and_missing_surfaces():
+    md = pytest.importorskip("manifold3d")
+    from harness4d.check import _pickup_overlap
+
+    cube = md.Manifold.cube((2.0, 2.0, 2.0), True).to_mesh()
+    mesh = dict(xyz_mm=cube.vert_properties[:, :3].tolist(), faces=cube.tri_verts.tolist())
+
+    def pose(x):
+        return dict(xyz=[x / 100.0, 0.0, 0.0], quat=[1.0, 0.0, 0.0, 0.0])
+
+    state = dict(
+        contact_surfaces=[mesh] * 3,
+        roles=["object", "a", "b"],
+        first=1,
+        poses=[[pose(x), pose(-3), pose(3)] for x in (-1.0, 0.0, 1.5)],
+    )
+    a = _pickup_overlap(state, 1.0)
+    assert a["complete"] and not a["clear"] and a["above"] == a["carry_above"] == 1
+    assert a["poses_above"] == [2] and a["peak_mm3"] == pytest.approx(2.0)
+    assert _pickup_overlap(state, 2.01)["clear"]
+    state["support_box"] = dict(size_mm=[10.0, 10.0, 1.0], center_mm=[0.0, 0.0, -0.75])
+    b = _pickup_overlap(state, 2.1)
+    assert b["above"] == b["environment_above"] == 3 and b["jaw_above"] == 0
+    bad = dict(mesh, faces=mesh["faces"][:-1])
+    state["contact_surfaces"][2] = bad
+    c = _pickup_overlap(state, 3.1)
+    assert c["clear"] is None and not c["complete"] and c["unmeasurable"] == ["b"]
+    state["contact_surfaces"][0] = bad
+    c = _pickup_overlap(state, 1.0)
+    assert c["above"] is None and c["peak_mm3"] is None and c["measured_pairs"] == 0
+
+
+def test_visible_audit_rejects_nonfinite_thresholds(tmp_path):
+    from harness4d.check import validate_pickup
+
+    path = tmp_path / "in.blend"
+    path.write_bytes(b"fixture")
+    contract = dict(groups=[["body"], ["left", "right"]], grasps=[["body", "left", "right"]], windows=[[6, 7, 8]])
+    with pytest.raises(ValueError, match="volume limit"):
+        validate_pickup(path, tmp_path / "out", contract, overlap_limit_mm3=float("nan"))

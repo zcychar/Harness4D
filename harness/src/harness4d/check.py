@@ -880,6 +880,134 @@ def propose_articulated_grip(
     )
 
 
+def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
+    """Audit the actual payload pose against every other actor, including any support.
+
+    Samples use physical millimetres, not Bullet's numerical margins. Mesh
+    failures make coverage partial and never count as collision-free bodies.
+    """
+    import manifold3d as md
+    from scipy.spatial.transform import Rotation
+
+    poses = row["poses"]
+    names = list(row["roles"])
+    parts = row["contact_surfaces"]
+    if not poses or len(parts) != len(names) or len(names) < 3:
+        raise ValueError("Incomplete replay")
+    pos = 100 * np.asarray([[p["xyz"] for p in step] for step in poses], dtype=np.float64)
+    q = np.asarray([[p["quat"] for p in step] for step in poses], dtype=np.float64)
+    if pos.shape != (len(poses), len(names), 3) or not np.isfinite(pos).all():
+        raise ValueError("Invalid actor poses")
+    if q.shape != (len(poses), len(names), 4) or not np.allclose(np.linalg.norm(q, axis=-1), 1, atol=1e-4):
+        raise ValueError("Invalid actor rotations")
+    rot = Rotation.from_quat(q.reshape(-1, 4)[:, [1, 2, 3, 0]]).as_matrix().reshape(*q.shape[:2], 3, 3)
+    indices = np.arange(len(poses))
+
+    def body(i):
+        if i == len(parts):
+            support = row["support_box"]
+            return md.Manifold.cube(tuple(support["size_mm"]), True).translate(tuple(support["center_mm"]))
+        model = parts[i]
+        try:
+            return md.Manifold(
+                md.Mesh(
+                    np.ascontiguousarray(model["xyz_mm"], np.float32), np.ascontiguousarray(model["faces"], np.uint32)
+                )
+            )
+        except md.ManifoldError:
+            return None
+
+    def valid(s):
+        return s is not None and s.status() == md.Error.NoError and np.isfinite(s.volume()) and s.volume() > 0
+
+    static_support = "support_box" in row
+    if static_support:
+        names.append("[initial support]")
+    observed = []
+    unknown = []
+    peak = np.zeros(len(poses))
+    first = row["first"]
+    thresholded = np.zeros((3, len(poses)), bool)
+    payload = body(0)
+    if not valid(payload):
+        unknown.append(names[0])
+    else:
+        obj = np.asarray(parts[0]["xyz_mm"], dtype=np.float64)
+        for index, name in enumerate(names[1:], 1):
+            obstacle = body(index)
+            if not valid(obstacle):
+                unknown.append(name)
+                continue
+            # Work in payload coordinates to avoid cancellation at large scene offsets.
+            if index == len(parts):
+                vertices = np.asarray(obstacle.to_mesh().vert_properties[:, :3], dtype=np.float64)
+            else:
+                vertices = np.asarray(parts[index]["xyz_mm"], dtype=np.float64)
+            samples = np.zeros(len(poses))
+            valid_pair = True
+            try:
+                for start in range(0, len(poses), 64):
+                    step = slice(start, start + 64)
+                    fixed = index == len(parts)
+                    xyz = vertices if fixed else vertices @ rot[step, index].swapaxes(1, 2) + pos[step, index, None, :]
+                    local = (xyz - pos[step, 0, None, :]) @ rot[step, 0]
+                    overlap = np.minimum(obj.max(0), local.max(1)) - np.maximum(obj.min(0), local.min(1))
+                    for t in indices[step][(overlap > 0).all(axis=1)]:
+                        basis = rot[t, 0].T
+                        delta = -pos[t, 0] if fixed else pos[t, index] - pos[t, 0]
+                        relative = np.column_stack([basis if fixed else basis @ rot[t, index], basis @ delta])
+                        c = payload ^ obstacle.transform(relative)
+                        volume = c.volume()
+                        if (
+                            c.status() != md.Error.NoError
+                            or not np.isfinite(volume)
+                            or not -0.001 <= volume <= min(payload.volume(), obstacle.volume()) + 0.001
+                        ):
+                            valid_pair = False
+                            break
+                        samples[t] = max(volume, 0.0)
+                    if not valid_pair:
+                        break
+            except md.ManifoldError:
+                valid_pair = False
+            if not valid_pair:
+                unknown.append(name)
+                continue
+            peak = np.maximum(peak, samples)
+            hits = samples > limit
+            thresholded[0] |= hits
+            thresholded[1 if index <= 2 else 2] |= hits
+            observed.append(
+                dict(
+                    actor=name,
+                    kind="jaw" if index <= 2 else ("support" if index == len(parts) else "context"),
+                    peak_mm3=float(samples.max()),
+                    peak_step=int(samples.argmax()) if samples.max() > 0 else None,
+                    above=int(hits.sum()),
+                    carry_above=int(hits[first:].sum()),
+                )
+            )
+    complete = not unknown and len(observed) == len(names) - 1
+    return dict(
+        method="sampled_visible_volume",
+        limit_mm3=limit,
+        samples=len(poses),
+        carry_samples=len(poses) - first,
+        measured_pairs=len(observed),
+        possible_pairs=len(names) - 1,
+        unmeasurable=unknown,
+        complete=complete,
+        peak_mm3=float(peak.max()) if observed else None,
+        above=int(thresholded[0].sum()) if observed else None,
+        carry_above=int(thresholded[0, first:].sum()) if observed else None,
+        jaw_above=int(thresholded[1].sum()) if observed else None,
+        environment_above=int(thresholded[2].sum()) if observed else None,
+        poses_above=np.flatnonzero(thresholded[0]).tolist(),
+        pairs=observed,
+        clear=(not bool(thresholded[0].any())) if complete else None,
+    )
+
+
 def validate_pickup(
     blend_path: str | Path,
     out_dir: str | Path,
@@ -889,6 +1017,7 @@ def validate_pickup(
     floor_z: float | None = None,
     context: bool = False,
     trace: bool = False,
+    overlap_limit_mm3: float | None = None,
     blender_bin: str | None = None,
     timeout: float = 600.0,
 ) -> dict[str, Any]:
@@ -901,6 +1030,11 @@ def validate_pickup(
     under the initial position. floor_z is an optional known height in scene units.
     Unobservable starts, changing topology and insufficient lift are reported separately.
     The 48 or 240 Hz replay must sample the original frame times exactly.
+    Supply overlap_limit_mm3 to audit the free object's actual contact volumes
+    using optional manifold3d. The original pose verdict is preserved as passed.
+    verified_transport requires a full, collision-checked environment.
+    verified_pickup additionally requires observable approach from an open grasp.
+    This covers sampled instants only and does not prove continuous separation.
     """
     groups = contract.get("groups", [])
     names = sum(groups, [])
@@ -925,7 +1059,21 @@ def validate_pickup(
         raise ValueError("Output cannot alias the input")
     root.mkdir(exist_ok=True, parents=True)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    cfg = dict(contract=contract, rate=rate, floor=floor_z, context=context, trace=trace)
+    volume = overlap_limit_mm3 is not None
+    if volume:
+        if not np.isfinite(overlap_limit_mm3) or overlap_limit_mm3 < 0:
+            raise ValueError("Invalid contact volume limit")
+        if importlib.util.find_spec("manifold3d") is None:
+            raise RuntimeError("Install manifold3d for visible contact volume auditing")
+    cfg = dict(
+        contract=contract,
+        rate=rate,
+        floor=floor_z,
+        context=context,
+        trace=trace or volume,
+        audit_volume=volume,
+        overlap_limit_mm3=overlap_limit_mm3,
+    )
     exe = resolve_runtime_paths(blender_bin).blender_bin
     with tempfile.TemporaryDirectory(dir=root) as temp:
         work = Path(temp)
@@ -954,6 +1102,21 @@ def validate_pickup(
             raise RuntimeError("Parent changed during pickup validation")
         report = work / "pickup.json"
         result = json.loads(report.read_text())
+        if overlap_limit_mm3 is not None:
+            for row in result["records"]:
+                row["verified_transport"] = row["verified_pickup"] = None
+                if "contact_surfaces" in row:
+                    stats = _pickup_overlap(row, overlap_limit_mm3)
+                    row["contact_volume"] = stats
+                    if context and stats["complete"] and row["status"] == "evaluated":
+                        row["verified_transport"] = bool(row["passed"] and stats["clear"])
+                        if row["started_open"]:
+                            row["verified_pickup"] = row["verified_transport"]
+                    row.pop("contact_surfaces")
+                    if not trace:
+                        row.pop("poses")
+                        row.pop("reference_mm")
+        cfg["trace"] = trace
         result.update(blend_sha256=digest, settings=cfg, threads=1)
         report.write_text(json.dumps(result, allow_nan=False))
         report.replace(dest)

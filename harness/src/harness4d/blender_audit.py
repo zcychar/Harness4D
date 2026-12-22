@@ -1724,6 +1724,22 @@ def _pickup_replay(scene, data):
         row.update(meta, **summary)
         if data["trace"]:
             row.update(poses=trace, reference_mm=target[:, 0].tolist())
+        if data.get("audit_volume"):
+            # Match the local coordinates of the exact visible meshes in _hold_probe.
+            row["contact_surfaces"] = [
+                dict(
+                    xyz_mm=(np.asarray((x - x.mean(0)) * (10 * units), np.float32).astype(float) * 100).tolist(),
+                    faces=faces,
+                )
+                for x, faces in state
+            ]
+            if support is not None:
+                vertices = state[0][0]
+                center_z = (support - vertices.mean(0)[2]) * units * 1000 - 5
+                span = np.ptp(vertices, axis=0) * units * 1000 * 1.12
+                row["support_box"] = dict(
+                    center_mm=[0, 0, float(center_z)], size_mm=[float(span[0]), float(span[1]), 10.0]
+                )
     return dict(records=records, engine=bpy.app.version_string, context=data["context"], units=units)
 
 
