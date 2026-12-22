@@ -348,6 +348,15 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                 "Repair pad clearance and timing before accepting motion driven by animation.",
             ]
         )
+        owners = {name: key for key, names in groups.items() for name in names}
+        for item in info.get("pair_history", [])[:5]:
+            a, b = item["pair"]
+            same = a in owners and owners[a] == owners.get(b)
+            warning = " Grouped together in the legacy check. Inspect this attachment." if same else ""
+            lines.append(
+                f"- Surface crossing `{a}` / `{b}` on {item['native']} native frames, "
+                f"{item['samples']} samples. Longest uninterrupted run {item['longest_frames']}.{warning}"
+            )
         sweep = info.get("swept")
         if sweep:
             lines.append(
@@ -743,6 +752,35 @@ def run_interaction_pass(
     return result
 
 
+def _pair_history(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Summarize sampled crossings without treating gaps as contact or surfaces as solid volume."""
+    times: dict[tuple[str, str], set[int]] = {}
+    steps = data["substeps"]
+    for tick, pairs in data["events"]:
+        for a, b in pairs:
+            key = (a, b) if a < b else (b, a)
+            times.setdefault(key, set()).add(tick)
+    results = []
+    for pair, ticks in times.items():
+        first = last = min(ticks)
+        longest = (first, first)
+        for tick in sorted(ticks):
+            if tick != last + 1:
+                first = tick
+            last = tick
+            if tick - first > longest[1] - longest[0]:
+                longest = (first, tick)
+        results.append(
+            dict(
+                pair=list(pair),
+                samples=len(ticks),
+                native=sum(t % steps == 0 for t in ticks),
+                longest_frames=[data["start"] + t / steps for t in longest],
+            )
+        )
+    return sorted(results, key=lambda r: (-r["samples"], r["pair"]))
+
+
 def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
     contacts = [entry for group in data["contacts"] for entry in group]
     held = sum(p["held"] for p in data["probes"])
@@ -751,6 +789,7 @@ def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
         samples=data["samples"],
         crossings=data["crossings"],
         first_events=data["events"][:3],
+        pair_history=_pair_history(data),
         substeps=data["substeps"],
         start=data["start"],
         paired=sum(row[3] for row in contacts),
@@ -833,3 +872,68 @@ def propose_articulated_grip(
     return dict(
         before=summarize_interactions(original), route=json.loads((root / "route.json").read_text()), after=verified
     )
+
+
+def prepare_contact_geometry(
+    blend_path: str | Path,
+    out_dir: str | Path,
+    contract: dict[str, Any],
+    *,
+    blender_bin: str | None = None,
+    timeout: float = 180.0,
+) -> dict[str, Any]:
+    """Prepare a separate contact candidate, without closing genuine holes or moving objects.
+
+    A conditioned shell still needs an independent volume and motion audit. In particular,
+    welding a seam does not establish that the whole scene is free from intersections.
+    """
+    import shutil
+
+    path = Path(blend_path).resolve()
+    root = Path(out_dir).resolve()
+    dest = root / "result.blend"
+    if path == dest.resolve():
+        raise ValueError("Use a separate output directory")
+    names = sum(contract.get("groups", []), [])
+    if not names or len(names) != len(set(names)):
+        raise ValueError("Expected nonempty disjoint groups")
+    root.mkdir(exist_ok=True, parents=True)
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    exe = resolve_runtime_paths(blender_bin).blender_bin
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        work = Path(temp)
+        request = work / "contract.json"
+        request.write_text(json.dumps(contract, allow_nan=False))
+        cmd = [
+            exe,
+            "--background",
+            "--threads",
+            "2",
+            "--factory-startup",
+            "--disable-autoexec",
+            "--python-exit-code",
+            "2",
+            str(path),
+            "--python",
+            str(Path(__file__).with_name("blender_audit.py")),
+            "--",
+            "--geometry-request",
+            str(request),
+        ]
+        proc = subprocess.run(cmd, env=build_headless_blender_env(exe), timeout=timeout, capture_output=True, text=True)
+        if proc.returncode:
+            raise RuntimeError(f"Geometry preparation failed: {proc.stderr[-800:]} {proc.stdout[-1200:]}")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+            raise RuntimeError("Parent changed during geometry preparation")
+        records = json.loads((work / "geometry.json").read_text())
+        if not any(r["changed"] for r in records.values()):
+            shutil.copyfile(path, work / "result.blend")
+        result = dict(
+            parent_sha256=sha,
+            records=records,
+            blend_sha256=hashlib.sha256((work / "result.blend").read_bytes()).hexdigest(),
+        )
+        (work / "geometry.json").write_text(json.dumps(result, allow_nan=False))
+        (work / "result.blend").replace(dest)
+        (work / "geometry.json").replace(root / "geometry.json")
+    return result

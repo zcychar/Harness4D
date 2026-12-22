@@ -1735,6 +1735,98 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
     )
 
 
+def _point_set_shift(a, b):
+    """Symmetric displacement of the evaluated vertices, independent of indexing."""
+
+    def directed(src, dst):
+        tree = mathutils.kdtree.KDTree(len(dst))
+        for index, point in enumerate(dst):
+            tree.insert(point, index)
+        tree.balance()
+        return max(tree.find(point)[2] for point in src)
+
+    return max(directed(a, b), directed(b, a))
+
+
+def _condition_shell(obj, graph, units):
+    """Weld coincident boundary vertices or flip an inverted single shell. Never cap an opening."""
+    mesh = obj.data
+    if mesh.shape_keys or mesh.animation_data or any(m.type not in {"BEVEL", "WEIGHTED_NORMAL"} for m in obj.modifiers):
+        return dict(changed=False, reason="unsupported deformation")
+    linear = np.array(obj.matrix_world)[:3, :3]
+    if np.linalg.det(linear) <= 0:
+        return dict(changed=False, reason="mirrored or singular transform")
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        before = len(bm.verts)
+        if not bm.faces:
+            return dict(changed=False, reason="empty")
+        boundary = [v for v in bm.verts if v.is_boundary]
+        if boundary:
+            # Absolute cap of one micrometre, with a second, relative feature-size cap.
+            tol = min(
+                1e-6 / (units * np.linalg.norm(linear, ord=2)),
+                max(obj.dimensions) * 1e-6 / np.linalg.norm(linear, ord=2),
+            )
+            bmesh.ops.remove_doubles(bm, verts=boundary, dist=tol)
+        removed = before - len(bm.verts)
+        if (
+            len(bm.faces) != len(mesh.polygons)
+            or any(not e.is_manifold or not e.is_contiguous for e in bm.edges)
+            or any(not v.is_manifold for v in bm.verts)
+        ):
+            return dict(changed=False, reason="open or nonorientable")
+        signed = bm.calc_volume(signed=True)
+        if not removed and signed > 0:
+            return dict(changed=False, reason="closed")
+        todo = [next(iter(bm.verts))]
+        seen = set(todo)
+        while todo:
+            v = todo.pop()
+            for edge in v.link_edges:
+                other = edge.other_vert(v)
+                if other not in seen:
+                    seen.add(other)
+                    todo.append(other)
+        if len(seen) != len(bm.verts) or not signed:
+            return dict(changed=False, reason="compound or degenerate")
+        if signed < 0:
+            bmesh.ops.reverse_faces(bm, faces=list(bm.faces))
+        bm.normal_update()
+        original = _Surface(obj, graph)
+        old_faces = len(original.faces)
+        fresh = mesh.copy()
+        bm.to_mesh(fresh)
+        fresh.update()
+        obj.data = fresh
+        graph.update()
+        revised = _Surface(obj, graph)
+        error = _point_set_shift(original.xyz, revised.xyz) * units
+        if error > 1e-6 or len(revised.faces) != old_faces:
+            obj.data = mesh
+            graph.update()
+            bpy.data.meshes.remove(fresh)
+            return dict(changed=False, reason="evaluated geometry changed", shift_mm=error * 1000)
+        return dict(changed=True, welded=removed, reversed=signed < 0, shift_mm=error * 1000)
+    finally:
+        bm.free()
+
+
+def _prepare_geometry(request):
+    scene = bpy.context.scene
+    scene.frame_set(scene.frame_start)
+    graph = bpy.context.evaluated_depsgraph_get()
+    names = sum(json.loads(request.read_text())["groups"], [])
+    records = {n: _condition_shell(scene.objects[n], graph, scene.unit_settings.scale_length) for n in names}
+    (request.parent / "geometry.json").write_text(json.dumps(records, allow_nan=False))
+    dest = (request.parent / "result.blend").resolve()
+    if dest == Path(bpy.data.filepath).resolve():
+        raise ValueError("Cannot overwrite parent")
+    if any(row["changed"] for row in records.values()):
+        bpy.ops.wm.save_as_mainfile(filepath=str(dest), compress=True, copy=True)
+
+
 def _grip_phase(request, phase):
     root = request.parent
     scene = bpy.context.scene
@@ -1759,7 +1851,9 @@ def _grip_phase(request, phase):
 if __name__ == "__main__":
     cli = _parse_cli_args()
     request = cli.get("interaction-request")
-    if cli.get("grip-request"):
+    if cli.get("geometry-request"):
+        _prepare_geometry(Path(cli["geometry-request"]))
+    elif cli.get("grip-request"):
         _grip_phase(Path(cli["grip-request"]), cli.get("phase"))
     elif request:
         path = Path(request)

@@ -105,3 +105,30 @@ def test_hinge_and_physics_selection():
     seq = ns["_lift_path"]([(initial, [])], 1.0, steps=60, carry=0.02)
     assert np.allclose(seq[30][0][0] - seq[0][0][0], [0, 0, 0.03])
     assert np.allclose(seq[-1][0][0] - seq[0][0][0], [0.02, 0, 0.03])
+
+
+def test_geometry_preserves_parent_and_requires_unambiguous_membership(tmp_path):
+    from harness4d.check import prepare_contact_geometry
+
+    path = tmp_path / "result.blend"
+    path.write_bytes(b"saved")
+    with pytest.raises(ValueError, match="separate"):
+        prepare_contact_geometry(path, tmp_path, {"groups": [["a"]]})
+    for groups in ([], [["a"], ["b", "a"]]):
+        with pytest.raises(ValueError, match="disjoint"):
+            prepare_contact_geometry(path, tmp_path / "proposal", {"groups": groups})
+    assert path.read_bytes() == b"saved"
+
+
+def test_gap_interrupts_pair_history():
+    from harness4d.check import _pair_history
+
+    events = [
+        [0, [["b", "a"], ["a", "b"]]],
+        [3, [["a", "b"]]],
+        [4, [["a", "b"], ["b", "c"]]],
+        [5, [["b", "a"]]],
+    ]
+    records = _pair_history(dict(start=2, substeps=4, events=events))
+    assert records[0] == dict(pair=["a", "b"], native=2, samples=4, longest_frames=[2.75, 3.25])
+    assert records[1] == dict(pair=["b", "c"], native=1, samples=1, longest_frames=[3, 3])
