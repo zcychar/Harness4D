@@ -1270,6 +1270,7 @@ def _mount_audit(row, contract, limit):
             and summary["above"] == 0
             and _sustained_seat(timing)
             and row.get("floor_clearance", {}).get("clear", True)
+            and row.get("landing", {}).get("clear", True)
         )
     return summary
 
@@ -1282,6 +1283,9 @@ def validate_mounted_pickup(blend_path, out_dir, free, *, blender_bin=None, time
     Estimate tangential slip at 48 Hz and reassess at 240 Hz. A positive
     controlled result requires accurate drive execution, load tracking,
     bilateral proximity and no sampled excess volume on load or links.
+    For a short descent ending at an observed stationary support, test
+    up to six smooth drive corrections with a fixed ground surface.
+    An assessed landing must clear the support and finish within 0.5 mm.
     Direct finger errors against the original animation stay in each record.
     """
     path = Path(blend_path).resolve()
@@ -1325,6 +1329,7 @@ def validate_mounted_pickup(blend_path, out_dir, free, *, blender_bin=None, time
                 span=[r["start"], r["end"]],
                 controlled=status["controlled"],
                 direct=r["passed"],
+                landing=r.get("landing"),
                 finger_error_mm=r["driver_error_mm"],
                 finger_error_deg=r["driver_error_deg"],
                 drive_error_mm=r["mount_test"]["driver_error_mm"],

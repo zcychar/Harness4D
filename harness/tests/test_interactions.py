@@ -310,6 +310,64 @@ def test_pickup_requires_explicit_valid_roles_and_window(tmp_path):
     assert p.read_bytes() == b"scene"
 
 
+def test_landing_change_is_limited_to_two_drive_translations():
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    names = {"_brake_mounts", "_placement_control"}
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+
+    def quat(_):
+        return SimpleNamespace(to_matrix=lambda: np.eye(3))
+
+    ns = {"np": np, "mathutils": SimpleNamespace(Quaternion=quat)}
+    exec(compile(tree, str(f), "exec"), ns)
+    track = [[(np.array([0.0, 0.0, z]), np.eye(3)) for _ in range(4)] for z in np.linspace(0.04, 0.0, 61)]
+    candidate = ns["_brake_mounts"](track, 240, 1.0, 0.1, 55, 1.0)
+    assert candidate[32][1][0][2] > track[32][1][0][2]
+    assert candidate[31][1] is track[31][1]
+    for i, row in enumerate(candidate):
+        assert row[0] is track[i][0] and row[3] is track[i][3]
+        assert row[1][1] is track[i][1][1]
+        assert np.array_equal(row[1][0], row[2][0])
+    assert candidate[-1][2][0][2] == pytest.approx(0.001)
+
+    def readout(offset):
+        return [
+            [dict(xyz=[0.0, 0.0, (position[0][0][2] - 0.04) * 10 + offset], quat=[1, 0, 0, 0])] for position in track
+        ]
+
+    tries = []
+
+    def replay(state, units, proposal, measured, **kwargs):
+        tries.append(proposal)
+        assert kwargs["support_span_mm"] is span and kwargs["support"] == 0
+        measured.extend(readout(-0.005 + 10 * proposal[-1][1][0][2]))
+        kwargs["mount"]["controls"].append(len(tries))
+
+    ns["_hold_probe"] = replay
+    span = np.ones(2) * 500
+    for dt, expected in [(-0.005, 2), (0.002, 0), (-0.05, 0)]:
+        commands = [list(r) for r in track]
+        meta = dict(first=5, rate=240, landing={"z_mm": -40.0})
+        trace = readout(dt)
+        mount = dict(controls=[0])
+        tries.clear()
+        ns["_placement_control"]([(np.zeros((2, 3)), [])], 1.0, track, commands, meta, trace, 0.0, span, mount)
+        assert len(tries) == expected
+        assert meta["landing"]["clear"] == (dt > -0.01)
+        if expected:
+            assert mount["controls"] == [1]
+            assert commands[-1][1][0][2] == pytest.approx(0.0008)
+        else:
+            assert commands[-1][1][0][2] == 0 and mount["controls"] == [0]
+
+
 def test_support_covers_swept_motion_and_signed_floor_catches_tunneling():
     import ast
     from pathlib import Path

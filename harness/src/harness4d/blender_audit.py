@@ -1797,10 +1797,123 @@ def _pickup_record(scene, graph, grip, span, population, data):
         first=first,
         peak=int(np.argmax(lift)),
     )
+    if data.get("mount", {}).get("calibration") and data["context"]:
+        # Still at the end of the author-specified transfer. Identify the actual
+        # surface here; the initial support can belong to a different part.
+        end_body = _Surface(actors[0], graph)
+        try:
+            obstacle, z = _initial_support(scene, graph, end_body, grip, population, units, data["floor"])
+        except ValueError:
+            pass
+        else:
+            # A moving support cannot be treated as a fixed height.
+            still = True
+            if obstacle is not None:
+                index = names.index(obstacle)
+                p, r = snapshots[-1][index]
+                still = all(
+                    np.linalg.norm(row[index][0] - p) * units < 1e-5 and np.allclose(row[index][1], r, atol=1e-5)
+                    for row in snapshots[-round(rate * 0.35) :]
+                )
+            if still:
+                meta["landing"] = dict(
+                    surface=obstacle,
+                    z_mm=float(z - state[0][0].mean(0)[2]) * (units * 1000),
+                    goal_mm=float(end_body.lo[2] - z) * (units * 1000),
+                )
     # Other geometry can support the load initially without supporting its entire motion.
     if data["context"] and data["floor"] is not None:
         return meta, state, snapshots, data["floor"]
     return meta, state, snapshots, plane if proxy else None
+
+
+def _brake_mounts(commands, rate, units, duration, stop, offset):
+    """Apply the same C2 vertical correction to the two drives. Preserve the load."""
+    trial = [list(row) for row in commands]
+    u = np.clip(1 - (stop - np.arange(len(trial), dtype=float)) / (duration * rate), 0, 1)
+    weights = u**3 * (10 - 15 * u + 6 * u**2)
+    for i in np.flatnonzero(weights > 0):
+        correction = np.array([0.0, 0.0, offset * weights[i] / (1000 * units)])
+        for j in (1, 2):
+            p, rot = trial[i][j]
+            trial[i][j] = p + correction, rot
+    return trial
+
+
+def _placement_control(state, units, path, commands, meta, trace, support, span, mount):
+    """Test bounded drive changes in the same world, without steering the payload."""
+    landing = meta["landing"]
+    rate = meta["rate"]
+    motion = np.array([step[0][0] for step in path])
+    ref = (motion - motion[0]) * 1000 * units
+    z = ref[:, 2] - ref[-1, 2]
+    if max(z) < 10:
+        return
+    last = int(np.flatnonzero(z >= 3)[-1])
+    if len(z) - last > 0.35 * rate or np.linalg.norm(ref[last, :2] - ref[-1, :2]) > 10 or min(z[last:]) < -0.2:
+        return
+    vertices = state[0][0]
+    x = np.asarray((vertices - vertices.mean(0)) * (10 * units), np.float32).astype(float) * 100
+    intended = np.array([v[0][1] for v in path])
+
+    def assess(trial):
+        act = np.array([b[0]["xyz"] for b in trial]) * 100
+        rot = np.array([np.array(mathutils.Quaternion(t[0]["quat"]).to_matrix()) for t in trial])
+        error = np.linalg.norm((act - ref)[meta["first"] :], axis=1)
+        turn = np.rad2deg(np.arccos(np.clip((np.sum(rot * intended, axis=(1, 2)) - 1) * 0.5, -1, 1)))
+        distance = act[last:, 2] + (rot[last:, 2] @ x.T).min(1) - landing["z_mm"]
+        near = distance < 0.3
+        return dict(
+            contact=last + int(np.argmax(near)) if near.any() else len(trial) - 1,
+            minimum=float(distance.min()),
+            final=float(distance[-1]),
+            error=float(error.max()),
+            angle=float(turn[meta["first"] :].max()),
+        )
+
+    def valid(d):
+        return d["minimum"] >= 0 and d["final"] <= 0.5 and d["error"] <= 2 and d["angle"] <= 6
+
+    initial = assess(trace)
+    tests = [dict(offset=0.0, **initial)]
+    landing.update(probes=tests, chosen=0, clear=valid(initial))
+    if valid(initial) or initial["error"] > 3 or initial["angle"] > 6:
+        return
+    speed = abs(z[last] - z[last + 1]) * rate
+    duration = float(np.clip(16 / max(speed, 0.01), 0.075, 0.18))
+    best = None
+    # Distinguish first contact from the end of the carry. Fixed budget per timing.
+    for seconds, stop in ((duration, initial["contact"]), (0.18, len(commands) - 1)):
+        offset, previous = 0.0, initial
+        lower, upper = -2.0, 2.0
+        for _ in range(3):
+            if previous["minimum"] < 0:
+                lower = offset
+                step = 0.30 - previous["minimum"]
+            else:
+                upper = offset
+                step = 0.23 - previous["final"]
+            offset += step
+            if not lower < offset < upper:
+                offset = 0.5 * (lower + upper)
+            proposal = _brake_mounts(commands, rate, units, seconds, stop, offset)
+            test_mount = dict(mount, controls=[])
+            measured = []
+            _hold_probe(
+                state, units, proposal, measured, rate=rate, support=support, support_span_mm=span, mount=test_mount
+            )
+            previous = assess(measured)
+            tests.append(dict(offset=offset, end=stop, duration=seconds, **previous))
+            if valid(previous):
+                if best is None or abs(offset) < best[0]:
+                    best = abs(offset), proposal, test_mount["controls"], measured, len(tests) - 1
+                break
+    if best is not None:
+        _, schedule, controls, replay, selected = best
+        commands[:] = schedule
+        mount["controls"] = controls
+        trace[:] = replay
+        landing.update(chosen=selected, clear=True)
 
 
 def _pickup_metrics(target, actual, intended_rot, actual_rot, first, peak):
@@ -1882,6 +1995,8 @@ def _pickup_replay(scene, data):
         _hold_probe(
             state, units, commands, trace, rate=meta["rate"], support=support, support_span_mm=floor_span, mount=mount
         )
+        if mount is not None and "landing" in meta:
+            _placement_control(state, units, path, commands, meta, trace, support, floor_span, mount)
         points = np.array([[p[0] for p in step] for step in path])
         target = (points - points[0, 0]) * (1000 * units)
         actual = np.array([[pose["xyz"] for pose in step] for step in trace]) * 100
