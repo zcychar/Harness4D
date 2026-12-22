@@ -1455,3 +1455,105 @@ def test_native_curve_replay_rejects_changed_or_stale_geometry(tmp_path):
         check._verify_native(tmp_path, groups[::-1], None)
     pytest.importorskip("ipctk")
     assert check._verify_native(tmp_path, groups, None)["clear"]
+
+
+def _free_example(settle=0):
+    groups, grip = [["payload"], ["left", "right"]], [["payload", "left", "right"]]
+    windows = [[4, 5, 6]]
+    contract = dict(groups=groups, grasps=grip, windows=windows)
+
+    # Four animation checks and ten engine measurements per frame have two shared instants.
+    def motion(shift, drift, stamp):
+        t = np.arange(21) / 4
+        x = np.column_stack((t + shift, t * 0, drift * t))
+        track = dict(stable=True, vertices=3, topology="patch", centers_mm=x.tolist())
+        return dict(
+            fps=24,
+            substeps=4,
+            start=1,
+            samples=21,
+            blend_sha256=stamp * 64,
+            actor_groups=groups,
+            grasp_roles=grip,
+            windows=windows,
+            payload_motion={"payload": track},
+        )
+
+    before = motion(0, 0, "a")
+    after = motion(2, 1, "b")
+    t = np.r_[np.zeros(settle), np.arange(51) / 10]
+    target = np.column_stack((t, t * 0, t))
+    settings = dict(rate=240, contract=contract, context=True)
+    if settle:
+        settings["mount"] = dict(initial_settle=settle, intervals=[[0, 0]])
+    r = dict(
+        begin=1,
+        start=4,
+        end=6,
+        first=30 + settle,
+        settling=settle,
+        roles=grip[0],
+        grasp=0,
+        interval=0,
+        rate=240,
+        status="evaluated",
+        reference_mm=target.tolist(),
+        poses=[[dict(xyz=p.tolist())] for p in target / 100],
+    )
+    free = dict(context=True, settings=settings, records=[r], blend_sha256=after["blend_sha256"])
+    return before, after, free
+
+
+@pytest.mark.parametrize("settle", [0, 4])
+def test_compare_free_motion_on_shared_clock(settle):
+    from harness4d.check import _compare_free_motion, compare_payload_motion
+
+    a, b, replay = _free_example(settle)
+    assert compare_payload_motion(a, b, limit_mm=6.0)["passed"]
+    q = _compare_free_motion(a, b, replay, 5.0)
+    assert q["shared_hz"] == 48 and not q["passed"]
+    row = q["segments"][0]
+    assert row["samples"] == 5
+    assert row["tracking_peak_mm"] == pytest.approx(0.0)
+    assert row["world_peak_mm"] == pytest.approx(np.hypot(2.0, 5.0))
+    assert row["relative_peak_mm"] == pytest.approx(5.0)
+    assert row["relative_peak_frame"] == 6
+    assert _compare_free_motion(a, b, replay, 6.0)["passed"]
+    # The edited animation is admissible, but the uncommanded load drifts mid-carry.
+    replay["records"][0]["poses"][settle + 35][0]["xyz"][2] += 0.04
+    bad = _compare_free_motion(a, b, replay, 6.0)
+    assert not bad["passed"]
+    assert bad["segments"][0]["relative_peak_frame"] == 4.5
+    assert bad["segments"][0]["tracking_peak_mm"] == pytest.approx(4.0)
+
+
+def test_free_trajectory_provenance_and_missing_data():
+    from harness4d.check import _compare_free_motion
+
+    a, b, replay = _free_example()
+    for row in (
+        dict(settling=3),
+        dict(grasp=1),
+        dict(start=5),
+        dict(interval=1),
+        dict(roles=["left"]),
+        dict(poses=[]),
+        dict(rate=480),
+        dict(first=1),
+        dict(synthetic_entry={}),
+    ):
+        altered = replay | {"records": [replay["records"][0] | row]}
+        with pytest.raises(ValueError):
+            _compare_free_motion(a, b, altered, 10.0)
+    with pytest.raises(ValueError):
+        _compare_free_motion(a, b, replay | {"blend_sha256": a["blend_sha256"]}, 10.0)
+    with pytest.raises(ValueError):
+        _compare_free_motion(a | {"windows": [[]]}, b, replay, 10.0)
+    with pytest.raises(ValueError):
+        _compare_free_motion(a, b, replay | {"records": replay["records"] * 2}, 10.0)
+    with pytest.raises(ValueError):
+        _compare_free_motion(a, b, replay | {"records": [dict(status="evaluated")]}, 10.0)
+    assert _compare_free_motion(a, b, replay | {"records": [dict(status="unavailable")]}, 10.0)["passed"] is None
+    replay["records"][0]["reference_mm"][-1][1] += 3.0
+    with pytest.raises(ValueError, match="targets"):
+        _compare_free_motion(a, b, replay, 10.0)

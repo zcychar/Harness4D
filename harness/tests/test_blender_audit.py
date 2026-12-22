@@ -78,6 +78,19 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
         assert data["rotation"]["clear"] and data["rotation"]["intervals"] == 1
     else:
         assert not data["rotation"]["clear"] and "Missing ipctk" in data["rotation"]["unknown"]
+    checked = run_check4d(
+        path,
+        tmp_path / "frozen",
+        no_render=True,
+        interaction_contract=spec,
+        interaction_substeps=2,
+        motion_reference=data,
+        motion_budget_mm=0.0,
+    )
+    frozen = checked["interaction"]["frozen_motion"]
+    assert frozen["animation_passed"]
+    assert frozen["replays"]["direct"]["passed"] is None
+    assert not frozen["passed"] and checked["status"] != "clean"
 
 
 @pytest.mark.blender

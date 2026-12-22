@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import subprocess
 import tempfile
 from pathlib import Path
@@ -452,6 +453,19 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                     f"peak displacement change {track['relative_peak_mm']:.3f} mm at "
                     f"frame {track['relative_peak_frame']:.3f}, RMS change {track['relative_rms_mm']:.3f} mm."
                 )
+            for driver, trial in motion.get("replays", {}).items():
+                lines.append(
+                    f"- Free load under {driver} drive against the frozen animation, "
+                    f"{trial['within']}/{trial['evaluated']} measured segments within budget. "
+                    f"Only common instants at {trial['shared_hz']:g} Hz are compared."
+                )
+                for row in trial["segments"][:8]:
+                    lines.append(
+                        f"  - {row['actor']} at frames {row['span']}. Peak world error "
+                        f"{row['world_peak_mm']:.3f} mm, displacement error {row['relative_peak_mm']:.3f} mm "
+                        f"at frame {row['relative_peak_frame']:.3f}, tracking error against the edited "
+                        f"target {row['tracking_peak_mm']:.3f} mm."
+                    )
         owners = {name: key for key, names in groups.items() for name in names}
         for item in info.get("pair_history", [])[:5]:
             a, b = item["pair"]
@@ -683,7 +697,8 @@ def run_check4d(
     """Audit a scene. Optionally limit payload edits against a trusted interaction replay.
 
     Supply the original run_interaction_pass result and an explicit distance budget
-    together. The reference stays external to the candidate scene and its contract.
+    together. Both animated edits and recorded free motion are compared to this
+    external reference. Reuse the reference's grasp windows when comparing edits.
     """
     if (motion_reference is None) != (motion_budget_mm is None):
         raise ValueError("Supply both the frozen motion and a distance budget")
@@ -877,6 +892,17 @@ def run_check4d(
                 info["mounted"] = validate_mounted_pickup(
                     b_path, o_dir / "mounted", free, blender_bin=paths.blender_bin, timeout=effective_timeout
                 )
+            if motion_reference is not None:
+                frozen = info["frozen_motion"]
+                measurements = {"direct": free}
+                if info.get("mounted", {}).get("eligible"):
+                    measurements["mounted"] = json.loads((o_dir / "mounted" / "240" / "pickup.json").read_text())
+                frozen["replays"] = {
+                    driver: _compare_free_motion(motion_reference, replay, record, frozen["limit_mm"])
+                    for driver, record in measurements.items()
+                }
+                frozen["animation_passed"] = frozen["passed"]
+                frozen["passed"] &= all(trial["passed"] is True for trial in frozen["replays"].values())
         raw_check["interaction"] = info
         if (
             (info.get("swept") and (info["swept"]["flagged"] or info["swept"]["unknown"]))
@@ -968,6 +994,102 @@ def compare_payload_motion(parent: dict, candidate: dict, *, limit_mm: float) ->
         limit_mm=float(limit_mm),
         tracks=tracks,
         passed=all(r["within_budget"] for r in tracks.values()),
+    )
+
+
+def _compare_free_motion(parent, candidate, report, limit_mm):
+    """Compare measured centers to a validated parent on the intersection of the two sample grids.
+
+    Caller has already checked the scene clocks and payload topology with compare_payload_motion.
+    Bullet stores displacements from the initial payload center in units of 100 mm.
+    A mounted replay prepends stationary solver steps, which occupy no source time.
+    """
+    cfg = report["settings"]
+    contract = cfg["contract"]
+    if (
+        report.get("blend_sha256") != candidate["blend_sha256"]
+        or not cfg.get("context")
+        or not report.get("context")
+        or cfg.get("approach") is not None
+        or contract["groups"] != candidate["actor_groups"]
+        or contract["grasps"] != candidate["grasp_roles"]
+        or contract["windows"] != candidate["windows"]
+        or contract["windows"] != parent.get("windows")
+    ):
+        raise ValueError("Free replay must match the scene, roles and frozen observation windows")
+    rate, fps, sub = cfg["rate"], parent["fps"], parent["substeps"]
+    div = round(rate / fps)
+    if div <= 0 or abs(div * fps - rate) > 1e-5:
+        raise ValueError("Incompatible free replay clock")
+    shared = math.gcd(div, sub)
+    origin = parent["start"]
+    rows = []
+    seen = set()
+    for r in report["records"]:
+        if "poses" not in r:
+            if r["status"] in ("evaluated", "driver_mismatch"):
+                raise ValueError("Missing free motion trace")
+            continue
+        index, slot = r["grasp"], r["interval"]
+        if (index, slot) in seen or not 0 <= index < len(contract["grasps"]):
+            raise ValueError("Invalid free replay segment")
+        seen.add((index, slot))
+        frames = np.asarray(contract["windows"][index])
+        spans = np.split(frames, np.flatnonzero(np.diff(frames) != 1) + 1)
+        begin, start, end = r["begin"], r["start"], r["end"]
+        skip = r.get("settling", 0)
+        if (
+            not 0 <= slot < len(spans)
+            or not len(spans[slot])
+            or (start, end) != (spans[slot][0], spans[slot][-1])
+            or r["roles"][:3] != list(contract["grasps"][index])
+            or "synthetic_entry" in r
+            or not origin <= begin <= start <= end
+            or (end - origin) * sub >= parent["samples"]
+            or r["rate"] != rate
+            or skip != cfg.get("mount", {}).get("initial_settle", 0)
+            or r["first"] != skip + (start - begin) * div
+        ):
+            raise ValueError("Unaligned roles or timing in free replay")
+        name = r["roles"][0]
+        count = skip + (end - begin) * div + 1
+        observed = np.asarray([step[0]["xyz"] for step in r["poses"]], float) * 100
+        reference = np.asarray(r["reference_mm"], float)
+        if any(x.shape != (count, 3) or not np.isfinite(x).all() for x in (observed, reference)):
+            raise ValueError("Incomplete center trace")
+        frames = np.arange((start - begin) * shared, (end - begin) * shared + 1)
+        take = skip + frames * (div // shared)
+        ix = (begin - origin) * sub + frames * (sub // shared)
+        first = (begin - origin) * sub
+        original, edited = (np.asarray(x["payload_motion"][name]["centers_mm"], float) for x in (parent, candidate))
+        # Allow the same 0.05 mm rigid-fit tolerance as the engine plus 1 micron for rounding.
+        if np.linalg.norm(edited[ix] - edited[first] - reference[take], axis=1).max() > 0.051:
+            raise ValueError("Replay targets differ from the measured scene")
+        # Keep both initial placement and any motion accumulated before lift.
+        error = observed[take] - (original[ix] - original[first])
+        world = np.linalg.norm(error + edited[first] - original[first], axis=1)
+        relative = np.linalg.norm(error, axis=1)
+        rows.append(
+            dict(
+                actor=name,
+                grasp=index,
+                span=[start, end],
+                samples=len(take),
+                tracking_peak_mm=float(np.linalg.norm(observed[take] - reference[take], axis=1).max()),
+                world_peak_mm=float(world.max()),
+                relative_peak_mm=float(relative.max()),
+                relative_peak_frame=float(begin + frames[relative.argmax()] / shared),
+                relative_rms_mm=float(np.sqrt(np.mean(relative**2))),
+                within_budget=bool(max(world.max(), relative.max()) <= limit_mm),
+            )
+        )
+    within = sum(r["within_budget"] for r in rows)
+    return dict(
+        shared_hz=shared * fps,
+        evaluated=len(rows),
+        within=within,
+        segments=rows,
+        passed=(within == len(rows)) if rows else None,
     )
 
 
