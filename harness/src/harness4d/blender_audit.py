@@ -1813,12 +1813,194 @@ def _condition_shell(obj, graph, units):
         bm.free()
 
 
+def _strict_overlap(a, b, eps):
+    """Require a surface crossing and a vertex strictly inside, ignoring coplanar contact."""
+    if not a.intersects(b):
+        return None
+    for source, target in [(a, b), (b, a)]:
+        mask = np.all((source.xyz > target.lo + eps) & (source.xyz < target.hi - eps), axis=1)
+        tree = target.tree()
+        for v in source.xyz[mask]:
+            point, normal, _, depth = tree.find_nearest(v)
+            if (
+                depth > eps
+                and np.dot(v - point, normal) < 0
+                and _is_point_inside_closed_solid(tree, mathutils.Vector(v))
+            ):
+                return v.tolist()
+    return None
+
+
+def _placed(part, offset):
+    view = object.__new__(_Surface)
+    view.xyz = part.xyz + offset
+    view.lo, view.hi = part.lo + offset, part.hi + offset
+    view.center, view.size, view.faces = part.center + offset, part.size, part.faces
+    view._bvh = None
+    return view
+
+
+def _floor_witnesses(part, obstacles, up, scale):
+    """Probe downward from the low contact patch. Track both support identity and signed gap."""
+    z = part.xyz @ up
+    low = part.xyz[z <= z.min() + 0.0002 / scale]
+    witnesses = {}
+    reach = min(0.005 / scale, part.size * 0.05)
+    for name, other in obstacles.items():
+        samples = low[np.all((low >= other.lo - abs(up) * reach) & (low <= other.hi + abs(up) * reach), axis=1)]
+        if not len(samples):
+            continue
+        heights = []
+        tree = other.tree()
+        for p in samples[:: max(1, len(samples) // 64)]:
+            loc, normal, _, d = tree.ray_cast(p + up * reach, -up, reach * 2)
+            if loc is not None and np.dot(normal, up) > 0.75:
+                heights.append((d - reach) * scale)
+        if heights and min(heights) < 0.0005:
+            witnesses[name] = min(heights)
+    return witnesses
+
+
+def _pack_pair(a, b, movable, other, up, scale):
+    """Bounded separation with an actual near-support witness and a rigid translation per group."""
+    witness = _strict_overlap(a, b, 1e-5 / scale)
+    if witness is None:
+        return None
+    # Search centres and footprint axes, and preserve the observed bottom support.
+    vec = b.center - a.center
+    side = vec - np.dot(vec, up) * up
+    trials = []
+    patches = [_floor_witnesses(obj, other, up, scale) if can else {} for obj, can in zip([a, b], movable, strict=True)]
+    radii = [a.size, b.size]
+    zero = np.zeros(3)
+    for small, support, sign in [(a, b, -1), (b, a, 1)]:
+        idx = int(sign > 0)
+        overlap = (support.xyz @ up).max() - (small.xyz @ up).min()
+        if movable[idx] and 1e-5 < overlap * scale < 0.005 and overlap < 0.04 * small.size:
+            shifts = [zero, zero]
+            shifts[idx] = (overlap + 2e-5 / scale) * up
+            if _floor_witnesses(_placed(small, shifts[idx]), {"base": support}, up, scale):
+                trials.append((shifts, "normal"))
+    if np.linalg.norm(side) > 1e-6 and any(patches):
+        basis = _unit(side)
+        across = np.cross(up, basis)
+        axes = [basis * math.cos(theta) + across * math.sin(theta) for theta in np.linspace(-1.2, 1.2, 9)]
+        for obj in (a, b):
+            q = obj.xyz - obj.center
+            planar = q - np.outer(q @ up, up)
+            axes.extend(np.linalg.eigh(planar.T @ planar)[1].T[1:])
+        for axis in axes:
+            if axis @ side < 0:
+                axis = -axis
+            lo, hi = 0.0, 0.15 * sum(size for size, patch in zip(radii, patches, strict=True) if patch)
+            if a.intersects(_placed(b, axis * hi)):
+                continue
+            for _ in range(16):
+                mid = (lo + hi) / 2
+                if a.intersects(_placed(b, axis * mid)):
+                    lo = mid
+                else:
+                    hi = mid
+            delta = axis * (hi + 2e-5 / scale)
+            shares = [0.5, 0.35, 0.65, 0.0, 1.0] if all(patches) else [float(bool(patches[0]))]
+            for share in shares:
+                trials.append(([-delta * share, delta * (1 - share)], "tangent"))
+
+    def cost(entry):
+        return sum(np.dot(s, s) for s in entry[0])
+
+    for shifts, mode in sorted(trials, key=cost):
+        moved = [_placed(o, d) for o, d in zip((a, b), shifts, strict=True)]
+        if moved[0].intersects(moved[1]):
+            continue
+        witnessed = []
+        for i, (old, new, d) in enumerate(zip([a, b], moved, shifts, strict=True)):
+            if not np.any(d):
+                continue
+            if not movable[i] or np.linalg.norm(d) > 0.15 * old.size:
+                break
+            now = _floor_witnesses(new, other, up, scale)
+            if mode == "tangent" and (
+                not patches[i] or any(n not in now or abs(now[n] - gap) > 0.0001 for n, gap in patches[i].items())
+            ):
+                break
+            if any(
+                new.intersects(obj) and (not old.intersects(obj) or _strict_overlap(new, obj, 1e-5 / scale))
+                for obj in other.values()
+            ):
+                break
+            if mode == "normal":
+                key = "other member"
+                previous = _floor_witnesses(old, {key: moved[1 - i]}, up, scale)
+                current = _floor_witnesses(new, {key: moved[1 - i]}, up, scale)
+                witnessed.append(dict(index=i, before=previous, after=current))
+            else:
+                witnessed.append(dict(index=i, before=patches[i], after=now))
+        else:
+            return dict(witness=witness, mode=mode, offsets=[s.tolist() for s in shifts], supports=witnessed)
+    return None
+
+
+def _fixed_layout(scene, groups, persistent):
+    """Condition fixed, independent members of a shared rigid frame only."""
+    scene.frame_set(scene.frame_start)
+    scale = scene.unit_settings.scale_length
+    graph = bpy.context.evaluated_depsgraph_get()
+    idx = {n: i for i, names in enumerate(groups) for n in names}
+    up = _unit(-np.asarray(scene.gravity))
+    report = []
+    changed = set()
+    for left, right in persistent:
+        if idx[left] == idx[right] or changed.intersection([left, right]):
+            continue
+        actors = [scene.objects[n] for n in (left, right)]
+
+        def static(obj):
+            return (
+                not obj.animation_data
+                and not obj.constraints
+                and obj.parent_type == "OBJECT"
+                and not obj.data.shape_keys
+                and not obj.data.animation_data
+                and all(m.type in {"BEVEL", "WEIGHTED_NORMAL"} for m in obj.modifiers)
+            )
+
+        movable = [len(groups[idx[obj.name]]) == 1 and not obj.children for obj in actors]
+        if not any(movable) or not all(map(static, actors)) or actors[0].parent != actors[1].parent:
+            continue
+        if actors[0].parent:
+            m = np.asarray(actors[0].parent.matrix_world)[:3, :3]
+            if not np.allclose(m.T @ m, np.eye(3), atol=1e-5):
+                continue
+        a, b = [_Surface(obj, graph) for obj in actors]
+        obstacles = {n: _Surface(scene.objects[n], graph) for n in idx if n not in (left, right)}
+        proposal = _pack_pair(a, b, movable, obstacles, up, scale)
+        if proposal is None:
+            report.append(dict(pair=[left, right], changed=False))
+            continue
+        for actor, delta in zip(actors, proposal["offsets"], strict=True):
+            if not any(delta):
+                continue
+            world = actor.matrix_world.copy()
+            world.translation += mathutils.Vector(delta)
+            actor.matrix_world = world
+            changed.add(actor.name)
+        graph.update()
+        report.append(dict(pair=[left, right], changed=True, **proposal))
+    return report
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
     graph = bpy.context.evaluated_depsgraph_get()
-    names = sum(json.loads(request.read_text())["groups"], [])
-    records = {n: _condition_shell(scene.objects[n], graph, scene.unit_settings.scale_length) for n in names}
+    data = json.loads(request.read_text())
+    if "persistent" in data:
+        changes = _fixed_layout(scene, data["groups"], data["persistent"])
+        records = {str(i): v for i, v in enumerate(changes)}
+    else:
+        names = sum(data["groups"], [])
+        records = {n: _condition_shell(scene.objects[n], graph, scene.unit_settings.scale_length) for n in names}
     (request.parent / "geometry.json").write_text(json.dumps(records, allow_nan=False))
     dest = (request.parent / "result.blend").resolve()
     if dest == Path(bpy.data.filepath).resolve():

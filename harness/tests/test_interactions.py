@@ -132,3 +132,25 @@ def test_gap_interrupts_pair_history():
     records = _pair_history(dict(start=2, substeps=4, events=events))
     assert records[0] == dict(pair=["a", "b"], native=2, samples=4, longest_frames=[2.75, 3.25])
     assert records[1] == dict(pair=["b", "c"], native=1, samples=1, longest_frames=[3, 3])
+
+
+def test_layout_requires_a_matching_parent(tmp_path):
+    import hashlib
+
+    from harness4d.check import prepare_contact_geometry
+
+    path = tmp_path / "parent.blend"
+    path.write_bytes(b"current")
+    destination = tmp_path / "placement"
+    groups = dict(groups=[["a"], ["b"]])
+    with pytest.raises(ValueError, match="Stale"):
+        prepare_contact_geometry(path, destination, groups, layout_from={"blend_sha256": "old"})
+    audit = dict(
+        blend_sha256=hashlib.sha256(b"current").hexdigest(),
+        start=1,
+        samples=1,
+        substeps=1,
+        events=[[0, [["a", "absent"]]]],
+    )
+    with pytest.raises(ValueError, match="outside"):
+        prepare_contact_geometry(path, destination, groups, layout_from=audit)

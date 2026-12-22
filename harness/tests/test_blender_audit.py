@@ -105,3 +105,48 @@ bpy.ops.wm.save_as_mainfile(filepath="""
     unchanged = prepare_contact_geometry(tmp_path / "prep/result.blend", tmp_path / "repeat", dict(groups=groups))
     assert unchanged["parent_sha256"] == unchanged["blend_sha256"]
     assert path.read_bytes() == before
+
+
+@pytest.mark.blender
+@pytest.mark.skipif(not HAS_BLENDER, reason="Headless Blender executable not installed.")
+def test_rigid_packing_preserves_ground_and_leaves_valid_contact(tmp_path: Path) -> None:
+    import hashlib
+
+    from harness4d.check import prepare_contact_geometry
+
+    script = tmp_path / "packing.py"
+    path = tmp_path / "fixture.blend"
+    script.write_text(
+        """import bpy
+bpy.ops.wm.read_factory_settings(use_empty=True)
+for name, pos, size in [
+    ("base", (0,0,-.01), (.35,.35,.02)),
+    ("a", (-.024,0,.025), (.05,.05,.05)),
+    ("b", (.020,0,.02), (.04,.04,.04)),
+]:
+    bpy.ops.mesh.primitive_cube_add(size=1,location=pos)
+    o=bpy.context.object
+    o.name=name
+    o.dimensions=size
+bpy.ops.wm.save_as_mainfile(filepath="""
+        + repr(str(path))
+        + ")"
+    )
+    subprocess.run(
+        [PATHS.blender_bin, "--background", "--factory-startup", "--python-exit-code", "2", "--python", str(script)],
+        check=True,
+        capture_output=True,
+    )
+    samples = [[t, [["a", "base"], ["a", "b"]]] for t in range(3)]
+    replay = dict(
+        blend_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), start=1, samples=3, substeps=1, events=samples
+    )
+    result = prepare_contact_geometry(
+        path, tmp_path / "output", dict(groups=[["base"], ["a"], ["b"]]), layout_from=replay
+    )
+    accepted = [r for r in result["records"].values() if r["changed"]]
+    assert len(accepted) == 1
+    pair = accepted[0]
+    assert pair["pair"] == ["a", "b"] and pair["mode"] == "tangent"
+    assert all(t[2] == 0.0 for t in pair["offsets"])
+    assert all("base" in t["after"] for t in pair["supports"])

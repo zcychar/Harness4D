@@ -881,9 +881,13 @@ def prepare_contact_geometry(
     *,
     blender_bin: str | None = None,
     timeout: float = 180.0,
+    layout_from: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Prepare a separate contact candidate, without closing genuine holes or moving objects.
+    """Prepare an isolated candidate for seam repair or support-aware rigid placement.
 
+    Pass a matching run_interaction_pass() record to propose bounded rigid placements
+    instead of shell conditioning. Re-run run_check4d() with the frozen contract and
+    reject a new collision or support loss before accepting any placement.
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
     """
@@ -899,11 +903,19 @@ def prepare_contact_geometry(
         raise ValueError("Expected nonempty disjoint groups")
     root.mkdir(exist_ok=True, parents=True)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    settings: dict[str, Any] = {"groups": contract["groups"]}
+    if layout_from is not None:
+        if layout_from.get("blend_sha256") != sha:
+            raise ValueError("Stale layout observations")
+        records = _pair_history(layout_from)
+        settings["persistent"] = [r["pair"] for r in records if r["samples"] >= 0.8 * layout_from["samples"]]
+        if any(n not in names for pair in settings["persistent"] for n in pair):
+            raise ValueError("Crossing outside the declared layout")
     exe = resolve_runtime_paths(blender_bin).blender_bin
     with tempfile.TemporaryDirectory(dir=root) as temp:
         work = Path(temp)
         request = work / "contract.json"
-        request.write_text(json.dumps(contract, allow_nan=False))
+        request.write_text(json.dumps(settings, allow_nan=False))
         cmd = [
             exe,
             "--background",
@@ -929,6 +941,7 @@ def prepare_contact_geometry(
         if not any(r["changed"] for r in records.values()):
             shutil.copyfile(path, work / "result.blend")
         result = dict(
+            operation="layout" if layout_from is not None else "shell",
             parent_sha256=sha,
             records=records,
             blend_sha256=hashlib.sha256((work / "result.blend").read_bytes()).hexdigest(),
