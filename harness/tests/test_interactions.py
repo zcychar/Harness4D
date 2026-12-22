@@ -4,6 +4,39 @@ import pytest
 from harness4d.check import align_source_motion, run_interaction_pass, summarize_interactions
 
 
+def test_explicit_plane_counts_unique_ticks_and_preserves_units():
+    import ast
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from harness4d import check
+
+    code = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(code.read_text())
+    tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_DeclaredPlane"]
+    env = dict(np=np)
+    exec(compile(tree, str(code), "exec"), env)
+    plane = env["_DeclaredPlane"]
+    for bad in [False, np.inf, "0"]:
+        with pytest.raises(ValueError):
+            plane(bad, 1.0)
+    probe = plane(-1.0, 0.01)
+    assert not probe.report()["clear"]
+
+    def pair(d):
+        return {n: SimpleNamespace(xyz=np.array([[0.0, 0.0, d]])) for n in ("L", "R")}
+
+    probe.add(pair(-1.009))
+    assert probe.report()["clear"]
+    probe.add(pair(-1.02))
+    probe.add(pair(-1.15))
+    v = probe.report()
+    assert v["below"] == 2 and v["deep"] == 1 and not v["clear"]
+    assert v["actors"]["R"]["minimum_tick"] == 2 and v["actors"]["L"]["min_mm"] == pytest.approx(-1.5)
+    with pytest.raises(ValueError, match="Missing"):
+        probe.add({})
+
+
 def test_track_fixed_pad_points_after_slide_rotation_and_loss():
     from harness4d.check import _material_drift
 

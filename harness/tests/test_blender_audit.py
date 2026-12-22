@@ -64,11 +64,14 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
         ],
         check=True,
     )
-    spec = dict(groups=[["target"], ["a", "b"]], grasps=[["target", "a", "b"]], windows=[[]])
+    spec = dict(groups=[["target"], ["a", "b"]], grasps=[["target", "a", "b"]], windows=[[]], floor_z=0.0)
     data = run_interaction_pass(path, tmp_path / "audit", spec, substeps=2, rotation_audit=True)
     assert len(data["payload_motion"]["target"]["centers_mm"]) == 3
     assert compare_payload_motion(data, data, limit_mm=0.0)["passed"]
     summary = summarize_interactions(data)
+    assert summary["floor_sweep"]["deep"] == 3
+    assert summary["floor_sweep"]["actors"]["target"]["min_mm"] == pytest.approx(-8.0)
+    assert not summary["floor_sweep"]["clear"]
     assert data["pad_intersections"] == [dict(pair=["a", "b"], ticks=[1])]
     assert summary["internal_conflict"] and not summary["crossings"]
     if data.get("swept"):

@@ -348,6 +348,16 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                 "Repair pad clearance and timing before accepting motion driven by animation.",
             ]
         )
+        if plane := info.get("floor_sweep"):
+            lines.append(
+                f"- Declared support Z = {plane['z']}. Below by more than {plane['limit_mm']} mm "
+                f"at {plane['below']}/{plane['samples']} sampled instants, over 1 mm at {plane['deep']} instants. "
+                "The support plane is a supplied assumption, separate from scene geometry."
+            )
+            for name, item in sorted(plane["actors"].items(), key=lambda x: x[1]["min_mm"])[:5]:
+                if item["below"]:
+                    frame = info["start"] + item["minimum_tick"] / info["substeps"]
+                    lines.append(f"- {name}, lowest clearance {item['min_mm']:.3f} mm at frame {frame:.3f}.")
         if motion := info.get("frozen_motion"):
             lines.append(
                 f"- Frozen payload motion compared with {motion['parent_sha256']}. "
@@ -765,6 +775,7 @@ def run_check4d(
             (info.get("swept") and (info["swept"]["flagged"] or info["swept"]["unknown"]))
             or info["crossings"]
             or info["internal_conflict"]
+            or (info.get("floor_sweep") and not info["floor_sweep"]["clear"])
             or not info.get("frozen_motion", {}).get("passed", True)
             or (rotation_audit and not info["rotation"]["clear"])
             or info["paired"] < info["expected"]
@@ -1230,6 +1241,7 @@ def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
     )
     return dict(
         internal_conflict=internal_conflict,
+        floor_sweep=data.get("floor_sweep"),
         pad_intersections=pads,
         swept=data.get("swept"),
         rotation=data.get("rotation"),

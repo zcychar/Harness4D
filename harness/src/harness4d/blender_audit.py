@@ -2390,6 +2390,51 @@ class _NativePaths:
         return None
 
 
+class _DeclaredPlane:
+    """One shared Z support height, only when explicitly part of the contract."""
+
+    def __init__(self, z, units):
+        if type(z) not in (int, float) or not np.isfinite(z) or not np.isfinite(units) or units <= 0:
+            raise ValueError("Expected a finite support level and positive unit scale")
+        self.z = z
+        self.scale = units * 1000
+        self.limit = 0.1
+        self.samples = self.below = self.deep = 0
+        self.actors = {}
+
+    def add(self, meshes):
+        if not meshes or (self.samples and self.actors.keys() != meshes.keys()):
+            raise ValueError("Missing mesh in support comparison")
+        low = float("inf")
+        for name, obj in meshes.items():
+            xyz = obj.xyz
+            if not len(xyz):
+                raise ValueError("Empty support geometry")
+            d = float((float(xyz[:, 2].min()) - self.z) * self.scale)
+            if not np.isfinite(d):
+                raise ValueError("Invalid support distance")
+            stats = self.actors.setdefault(name, dict(min_mm=d, minimum_tick=self.samples, below=0, deep=0))
+            if d < stats["min_mm"]:
+                stats.update(min_mm=d, minimum_tick=self.samples)
+            stats["below"] += int(d < -self.limit)
+            stats["deep"] += int(d < -1.0)
+            low = min(low, d)
+        self.below += int(low < -self.limit)
+        self.deep += int(low < -1.0)
+        self.samples += 1
+
+    def report(self):
+        return dict(
+            z=self.z,
+            samples=self.samples,
+            limit_mm=self.limit,
+            below=self.below,
+            deep=self.deep,
+            actors=self.actors,
+            clear=self.samples > 0 and self.below == 0,
+        )
+
+
 def _replay(scene, contract, out_dir, substeps, propose, clock, sweep, rotation_audit=False):
     groups = contract["groups"]
     grips = contract.get("grasps", [])
@@ -2436,9 +2481,12 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep, rotation_
     # Preserve the authored motion separately from any later free-body trace.
     fps = float(scene.render.fps / scene.render.fps_base)
     paths = {name: dict(centers_mm=[], stable=True) for name, _, _ in grips}
+    plane = _DeclaredPlane(contract["floor_z"], units) if contract.get("floor_z") is not None else None
     for j in range((end - start) * substeps + 1):
         t = start + j / substeps
         meshes = surfaces(t)
+        if plane:
+            plane.add(meshes)
         for name, track in paths.items():
             obj = meshes[name]
             topology = hashlib.sha256(np.ascontiguousarray(obj.faces, dtype="<i4").tobytes()).hexdigest()
@@ -2553,6 +2601,7 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep, rotation_
         start=start,
         fps=fps,
         payload_motion=paths,
+        floor_sweep=plane.report() if plane else None,
         crossings=len(events),
         topology_changes=ccd.unknown if ccd else [],
         path_error=path_error,
