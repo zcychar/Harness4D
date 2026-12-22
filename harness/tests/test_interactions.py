@@ -427,3 +427,38 @@ def test_reserved_displacement_bounds_rotated_vertices_and_rejects_invalid_reque
     ):
         with pytest.raises(ValueError, match="tolerance|plateau"):
             check.prepare_contact_geometry(p, tmp_path / "out", {"groups": [["body"]]}, **args)
+
+
+def test_joint_clearance_uses_one_offset_for_all_angles(tmp_path):
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    tree.body = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name in {"_joint_solution", "_outline", "_separating_cuts", "_rot2"}
+    ]
+    ns = {"np": np}
+    exec(compile(tree, str(f), "exec"), ns)
+    fixed = ns["_outline"]([[-5, -3], [0.2, -3], [0.2, 0], [-5, 0], [-3, -2]])
+    moving = ns["_outline"]([[0, -1], [120, -1], [120, 0], [0, 0]])
+    solve = ns["_joint_solution"]
+    (lo, hi), shift = solve([(fixed, moving)], 0.0, 0.5, 120.0, True, 0.02)
+    assert (lo, hi) == (0.0, 0.5) and 0 < np.linalg.norm(shift) < 1.0
+    for a in np.linspace(lo, hi, 200):
+        _, v = ns["_separating_cuts"](fixed, moving @ ns["_rot2"](a).T + shift, 0.019)
+        assert v.min() <= 0
+    raised = fixed + [76, 0.3]
+    (lo, hi), shift = solve([(raised, moving)], 0.0, 0.5, 120.0, False, 0.02)
+    assert 0 < lo < 0.03 and hi == 0.5 and np.linalg.norm(shift) == 0
+    assert solve([(raised + [0, 6], moving)], 0.0, 0.5, 120.0, False, 0.02) is None
+    p = tmp_path / "input.blend"
+    p.write_bytes(b"fixture")
+    with pytest.raises(ValueError, match="Stale joint"):
+        check.prepare_contact_geometry(
+            p, tmp_path / "out", dict(groups=[["left"], ["right"]]), joint_from={}, joint_stops=True
+        )

@@ -2803,12 +2803,210 @@ def _return_tracks(scene, spec):
     return records
 
 
+def _outline(points):
+    """Convex silhouette on the plane normal to a joint."""
+    points = np.unique(np.asarray(points, dtype=float), axis=0)
+
+    def chain(seq):
+        out = []
+        for q in seq:
+            while len(out) >= 2:
+                a, b = out[-1] - out[-2], q - out[-1]
+                if a[0] * b[1] - a[1] * b[0] > 1e-12:
+                    break
+                out.pop()
+            out.append(q)
+        return out[:-1]
+
+    hull = np.array(chain(points) + chain(points[::-1]))
+    if len(hull) < 3:
+        raise ValueError("Degenerate joint profile")
+    return hull
+
+
+def _rot2(angle):
+    c, s = np.cos(angle), np.sin(angle)
+    return np.array([[c, -s], [s, c]])
+
+
+def _separating_cuts(a, b, gap):
+    """A projected pair is separated if a displacement satisfies any one halfspace."""
+    edges = np.vstack([np.roll(x, 1, axis=0) - x for x in (a, b)])
+    norms = edges[:, [1, 0]] * [1, -1]
+    norms = norms / np.linalg.norm(norms, axis=1)[:, None]
+    n = np.vstack((norms, -norms))
+    rhs = np.max(a @ n.T, axis=0) - np.min(b @ n.T, axis=0) + gap
+    return n, rhs
+
+
+def _joint_solution(pairs, low, high, radius, near, gap):
+    """Smallest bounded angular stop or common pivot offset in the parent frame."""
+    angles = np.linspace(low, high, max(3, 1 + int(np.ceil(np.degrees(high - low) * 4))))
+
+    def at_angle(t):
+        rot = _rot2(t)
+        return [_separating_cuts(a, b @ rot.T, gap) for a, b in pairs]
+
+    if not near:
+
+        def clear(t):
+            return all(v.min() <= 0 for _, v in at_angle(t))
+
+        valid = np.array([clear(t) for t in angles])
+        ix = np.flatnonzero(valid)
+        if not len(ix) or valid.all() or not valid[ix[0] : ix[-1] + 1].all():
+            return
+        if not (valid[0] or valid[-1]):
+            return
+        left, right = low, high
+        bad, good = (high, angles[ix[-1]]) if valid[0] else (low, angles[ix[0]])
+        for _ in range(16):
+            t = (bad + good) / 2
+            if clear(t):
+                good = t
+            else:
+                bad = t
+        if valid[0]:
+            right = good
+        else:
+            left = good
+        if high - low - (right - left) > min(np.deg2rad(5), 0.1 * (high - low)):
+            return
+        return (left, right), np.zeros(2)
+    # Each colliding position yields a lower bound along every search direction.
+    # Verify the resulting candidates also keep the initially clear poses clear.
+    t = np.arange(144) * (2 * np.pi / 144)
+    directions = np.stack((np.cos(t), np.sin(t)), axis=1)
+    distance = np.zeros(len(t))
+    checks = []
+    for angle in angles:
+        for n, v in at_angle(angle):
+            checks.append((n, v))
+            if v.min() <= 0:
+                continue
+            dot = n @ directions.T
+            req = np.where(dot > 1e-8, v[:, None] / np.maximum(dot, 1e-8), np.inf)
+            distance = np.maximum(distance, req.min(axis=0))
+    for index in np.argsort(distance):
+        if distance[index] > radius * 0.02 or distance[index] <= 0:
+            break
+        shift = directions[index] * distance[index]
+        if all((n @ shift - v).max() >= -1e-8 for n, v in checks):
+            return (low, high), shift
+
+
+def _joint_profile(scene, graph, pivot, contacts, spec):
+    """Only allow rigid, one-DOF local joints. Measurements in the carrier's frame, in mm."""
+    if pivot.constraints or pivot.rotation_mode != "XYZ" or pivot.type != "EMPTY" or pivot.parent_type != "OBJECT":
+        raise ValueError("Unsupported joint")
+    if not np.allclose(np.array(pivot.matrix_parent_inverse), np.eye(4), atol=1e-6):
+        raise ValueError("Nontrivial parent inverse")
+    names = sorted({n for pair in contacts for n in pair})
+    peers = [scene.objects[n] for n in names]
+    if any(o.constraints or o.animation_data or o.data.shape_keys for o in peers):
+        raise ValueError("Independently animated surface")
+    scale = scene.unit_settings.scale_length * 1000
+    pose = []
+    for frame in range(scene.frame_start, scene.frame_end + 1):
+        scene.frame_set(frame)
+        pose.append(np.r_[pivot.rotation_euler[:], pivot.location[:], pivot.scale[:]])
+    pose = np.array(pose)
+    scene.frame_set(scene.frame_start)
+    angular = np.ptp(pose[:, :3], axis=0)
+    axis = int(np.argmax(angular))
+    plane = [(axis + 1) % 3, (axis + 2) % 3]
+    if (
+        angular[axis] < np.deg2rad(8)
+        or np.abs(pose[:, plane]).max() > 1e-5
+        or np.max(np.abs(pose[:, axis])) >= np.pi
+        or np.ptp(pose[:, 3:6], axis=0).max() * scale > 0.01
+        or not np.allclose(pose[:, 6:], 1, atol=1e-6)
+    ):
+        raise ValueError("Not a rigid single-axis joint")
+    carrier = np.array(pivot.parent.matrix_world) if pivot.parent else np.eye(4)
+    if not np.allclose(carrier[:3, :3].T @ carrier[:3, :3], np.eye(3), atol=1e-5):
+        raise ValueError("Scaled carrier")
+    origin = np.array(pivot.matrix_world.translation)
+    basis = carrier[:3, plane]
+    coords = {}
+    for obj in peers:
+        part = _Surface(obj, graph)
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(part.mesh)
+            if (
+                not bm.faces
+                or any(not e.is_manifold or not e.is_contiguous for e in bm.edges)
+                or bm.calc_volume(signed=True) <= 0
+            ):
+                raise ValueError("Unclosed joint part")
+        finally:
+            bm.free()
+        xy = (part.xyz - origin) @ basis * scale
+        if obj.parent == pivot:
+            xy = xy @ _rot2(pose[0, axis])
+        r = np.linalg.norm(xy, axis=1)
+        if np.ptp(r) < 0.02 * r.mean() and np.linalg.norm(xy.mean(axis=0)) < 0.02 * r.mean():
+            raise ValueError("Coaxial bearing needs a seat")
+        coords[obj.name] = _outline(xy)
+    radius = max(np.linalg.norm(coords[b], axis=1).max() for a, b in contacts)
+    pairs = [(coords[a], coords[b]) for a, b in contacts]
+    near = all(np.linalg.norm(a, axis=1).min() < 0.1 * radius for a, b in pairs)
+    if not (spec["seat"] if near else spec["stop"]):
+        raise ValueError("Inapplicable operation")
+    low, high = pose[:, axis].min(), pose[:, axis].max()
+    solution = _joint_solution(pairs, low, high, radius, near, min(0.1, 0.001 * radius))
+    if solution is None:
+        raise ValueError("No bounded nonintersecting arc")
+    (left, right), distance = solution
+    shift = np.zeros(3)
+    if near:
+        shift[plane] = distance
+        pivot.delta_location = tuple(np.array(pivot.delta_location) + shift / scale)
+    else:
+        limit = pivot.constraints.new("LIMIT_ROTATION")
+        limit.owner_space = "LOCAL"
+        tag = "xyz"[axis]
+        setattr(limit, "use_limit_" + tag, True)
+        setattr(limit, "min_" + tag, float(left) if left > low else -np.pi)
+        setattr(limit, "max_" + tag, float(right) if right < high else np.pi)
+    return dict(
+        changed=True,
+        axis=axis,
+        radius_mm=float(radius),
+        pairs=contacts,
+        first_deg=np.degrees([low, high]).tolist(),
+        final_deg=np.degrees([left, right]).tolist(),
+        shift_mm=shift.tolist(),
+    )
+
+
+def _joint_repair(scene, spec):
+    graph = bpy.context.evaluated_depsgraph_get()
+    proposed = {}
+    for a, b in spec["articulated"]:
+        for fixed, moving in [(a, b), (b, a)]:
+            pivot = scene.objects[moving].parent
+            if pivot and pivot.type == "EMPTY" and pivot.parent == scene.objects[fixed].parent:
+                proposed.setdefault(pivot.name, []).append((fixed, moving))
+    records = {}
+    for name, pairs in proposed.items():
+        try:
+            records[name] = _joint_profile(scene, graph, scene.objects[name], pairs, spec)
+        except ValueError as exc:
+            records[name] = dict(changed=False, reason=str(exc))
+    scene.frame_set(scene.frame_start)
+    return records
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
     graph = bpy.context.evaluated_depsgraph_get()
     data = json.loads(request.read_text())
-    if "connect" in data:
+    if "articulated" in data:
+        records = _joint_repair(scene, data)
+    elif "connect" in data:
         records = _return_tracks(scene, data)
     elif "detour" in data:
         records = _free_space_tracks(scene, data)
