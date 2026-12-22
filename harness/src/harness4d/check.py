@@ -432,6 +432,13 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                     f"Peak drift (mm): {r.get('drift_mm')}. Paired while carrying: {r.get('paired')}. "
                     f"Above-limit samples [hits, total]: {r.get('overlap')}. Worst obstacle: {r.get('obstacle')}."
                 )
+                fixed = r.get("material_drift") or {}
+                if fixed.get("status") == "tracked":
+                    lines.append(
+                        f"  Fixed-point tangential displacement {fixed['peak_tangent_mm']:.3f} mm. "
+                        f"Missing proximity per side {[side['missed'] for side in fixed['sides']]}. "
+                        "A fixed point is not a force measurement."
+                    )
             if pickup["limit_mm3"] is None:
                 lines.append("Install manifold3d for sampled solid checks. All measured poses remain uncertified.")
             else:
@@ -458,6 +465,15 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                     f"Volume limit exceeded on {r['above']}/{r['samples']} observations. "
                     f"Full geometric coverage: {r['complete']}."
                 )
+                tracked = r.get("material_drift") or {}
+                if tracked.get("status") == "tracked":
+                    lines.append(
+                        f"  Fixed pad point in load coordinates, largest tangential shift "
+                        f"{tracked['peak_tangent_mm']:.3f} mm. Initial normal opposition "
+                        f"{tracked['initial_opposition']:.3f}. Inspect loss of seating separately."
+                    )
+                elif tracked:
+                    lines.append(f"  Fixed pad point was not established ({tracked['status']}).")
     excs = raw_check.get("exceptions", [])
     if excs:
         lines.append("## Physical Exceptions (Top 6)")
@@ -1334,6 +1350,7 @@ def _summarize_pickup(report):
             seat_before_lift=s.get("both_before_lift"),
             transfer=r.get("verified_transport"),
             pickup=r.get("seated_pickup"),
+            material_drift=v.get("material_drift"),
         )
         if s:
             d.update(
@@ -1430,6 +1447,134 @@ def _seat_timing(row, pos, rot, near):
     )
 
 
+def _pad_anchor(pad, pad_faces, body, body_faces, reach):
+    """One surface pair, in a common frame. Only used for separated, nearby meshes."""
+    best = None
+    budget = 4_000_000
+
+    def nearby(first, second):
+        nonlocal budget
+        lo, hi = second.min(1), second.max(1)
+        for i in range(0, len(first), max(1, 32768 // max(len(second), 1))):
+            group = first[i : i + max(1, 32768 // max(len(second), 1))]
+            budget -= len(group) * len(second)
+            if budget < 0:
+                raise OverflowError
+            keep = (group[:, None].min(2) <= hi + reach) & (group[:, None].max(2) >= lo - reach)
+            a, b = np.where(keep.all(axis=2))
+            if len(a):
+                yield group[a], second[b]
+
+    def crop(x, other):
+        return x[((x.min(1) <= other.max(0) + reach) & (x.max(1) >= other.min(0) - reach)).all(1)]
+
+    def record(p, q):
+        nonlocal best
+        if len(p):
+            d = np.linalg.norm(p - q, axis=1)
+            i = d.argmin()
+            if d[i] <= reach and (best is None or d[i] < best[0]):
+                best = float(d[i]), p[i], q[i]
+
+    def dot(a, b):
+        return np.einsum("ij,ij->i", a, b)
+
+    def edges(x, faces, other):
+        ab = np.column_stack([faces.ravel(), np.roll(faces, 1, axis=1).ravel()])
+        z = crop(x[np.unique(np.sort(ab, axis=1), axis=0)], other)
+        return z[np.linalg.norm(z[:, 0] - z[:, 1], axis=1) > 1e-10]
+
+    for p, q, f, reverse in [(pad, body, body_faces, False), (body, pad, pad_faces, True)]:
+        for pts, triangles in nearby(crop(p[:, None], q), crop(q[f], p)):
+            x = pts[:, 0]
+            a, b, c = triangles.transpose(1, 0, 2)
+            v, w = b - a, c - a
+            vv, vw, ww = dot(v, v), dot(v, w), dot(w, w)
+            sv, sw = dot(x - a, v), dot(x - a, w)
+            det = vv * ww - vw**2
+            valid = det > 1e-12 * vv * ww
+            inv = 1.0 / np.where(valid, det, 1.0)
+            u, t = (ww * sv - vw * sw) * inv, (vv * sw - vw * sv) * inv
+            good = valid & (u >= 0) & (t >= 0) & (u + t <= 1)
+            y = a + u[:, None] * v + t[:, None] * w
+            if reverse:
+                record(y[good], x[good])
+            else:
+                record(x[good], y[good])
+
+    for e, f in nearby(edges(pad, pad_faces, body), edges(body, body_faces, pad)):
+        a, b = e.transpose(1, 0, 2)
+        c, d = f.transpose(1, 0, 2)
+        v, w, x = b - a, d - c, a - c
+        vv, vw, ww = dot(v, v), dot(v, w), dot(w, w)
+        sv, sw = dot(x, v), dot(x, w)
+        det = vv * ww - vw**2
+        free = det > 1e-12 * vv * ww
+        u = np.clip(np.where(free, (vw * sw - ww * sv) / np.where(free, det, 1.0), 0.0), 0.0, 1.0)
+        t = np.clip((u * vw + sw) / ww, 0.0, 1.0)
+        u = np.clip((vw * t - sv) / vv, 0.0, 1.0)
+        record(a + u[:, None] * v, c + t[:, None] * w)
+    return best
+
+
+def _material_drift(parts, pos, rot, first, near, seed_gap, reach):
+    """Track a fixed point per pad in payload coordinates. No re-seating after loss."""
+    if not np.all(near[:, first]):
+        return dict(status="missing_initial_pair")
+    a = parts[0]
+    load = np.asarray(a["xyz_mm"], float)
+    results = []
+    axes = []
+    for j in (1, 2):
+        gap = seed_gap[j - 1]
+        if not np.isfinite(gap) or gap < 1e-5:
+            return dict(status="ambiguous_initial_normal")
+        pad = parts[j]
+        tip = np.asarray(pad["xyz_mm"], float)
+        base = rot[first, 0].T
+        transform = base @ rot[first, j]
+        offset = base @ (pos[first, j] - pos[first, 0])
+        try:
+            witness = _pad_anchor(
+                tip @ transform.T + offset,
+                np.asarray(pad["faces"], int),
+                load,
+                np.asarray(a["faces"], int),
+                reach + 1e-4,
+            )
+        except OverflowError:
+            return dict(status="pair_budget")
+        if witness is None or abs(witness[0] - gap) > 1e-4 or witness[0] < 1e-5:
+            return dict(status="unverified_anchor")
+        distance, contact, foot = witness
+        axis = (foot - contact) / distance
+        axes.append(axis)
+        point = transform.T @ (contact - offset)
+        delta = pos[first:, j] - pos[first:, 0] + rot[first:, j] @ point
+        motion = (rot[first:, 0].swapaxes(1, 2) @ delta[..., None])[..., 0] - contact
+        normal = motion @ axis
+        slip = np.linalg.norm(motion - normal[:, None] * axis, axis=1)
+        results.append(
+            dict(
+                anchor_pad_mm=point.tolist(),
+                anchor_load_mm=foot.tolist(),
+                initial_gap_mm=distance,
+                peak_tangent_mm=float(slip.max()),
+                peak_step=int(slip.argmax()) + first,
+                peak_normal_mm=float(np.abs(normal).max()),
+                missed=int(np.count_nonzero(~near[j - 1, first:])),
+            )
+        )
+    return dict(
+        status="tracked",
+        first=first,
+        samples=len(pos) - first,
+        initial_opposition=float(-axes[0] @ axes[1]),
+        peak_tangent_mm=max(t["peak_tangent_mm"] for t in results),
+        sides=results,
+    )
+
+
 def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     """Audit the actual payload pose against every other actor, including any support.
 
@@ -1481,6 +1626,7 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     thresholded = np.zeros((3, len(poses)), bool)
     timing = "reference_mm" in row and "started_open" in row
     near = np.zeros((2, len(poses)), bool)
+    initial_gaps = np.full(2, np.nan)
     # Combined collision skins of two 0.15 mm meshes, plus 0.01 mm numeric tolerance.
     reach = 0.31
     payload = body(0)
@@ -1528,6 +1674,8 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
                                 valid_pair = False
                                 break
                             near[index - 1, t] = distance <= reach
+                            if t == first and samples[t] <= 1e-8:
+                                initial_gaps[index - 1] = distance
                     if not valid_pair:
                         break
             except md.ManifoldError:
@@ -1554,6 +1702,7 @@ def _pickup_overlap(row: dict[str, Any], limit: float) -> dict[str, Any]:
     return dict(
         method="sampled_visible_volume",
         seating=_seat_timing(row, pos, rot, near) if measured else None,
+        material_drift=_material_drift(parts, pos, rot, first, near, initial_gaps, reach) if measured else None,
         reach_mm=reach,
         limit_mm3=limit,
         samples=len(poses),
@@ -1696,6 +1845,7 @@ def validate_mounted_pickup(blend_path, out_dir, free, *, blender_bin=None, time
                 samples=r["contact_volume"]["samples"],
                 complete=status["complete"],
                 seating=r["contact_volume"]["seating"],
+                material_drift=r["contact_volume"].get("material_drift"),
             )
         )
     return dict(

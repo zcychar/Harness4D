@@ -4,6 +4,52 @@ import pytest
 from harness4d.check import align_source_motion, run_interaction_pass, summarize_interactions
 
 
+def test_track_fixed_pad_points_after_slide_rotation_and_loss():
+    from harness4d.check import _material_drift
+
+    # Two parallel faces. Translating the upper one does not change its minimum distance.
+    a = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0]], dtype=float)
+    part = dict(xyz_mm=a, faces=[[0, 1, 2]])
+    pad = dict(xyz_mm=a / 3, faces=[[0, 1, 2]])
+    p = np.zeros((5, 3, 3))
+    p[:, 1:, 2] = [0.25, -0.25]
+    p[:, 1:, :2] = 2
+    p[2:, 1, 0] += 2.6
+    p[3, 2, 2] -= 9.0
+    R = np.tile(np.eye(3), (len(p), 3, 1, 1))
+    R[2:] = [[0, -1, 0], [0, 0, -1], [1, 0, 0]]
+    pos = np.einsum("tnij,tnj->tni", R, p) + np.arange(len(p))[:, None, None] * 56
+    near = np.ones((2, len(p)), bool)
+    near[1, 3] = False
+
+    def probe(gaps=(0.25, 0.25)):
+        return _material_drift([part, pad, pad], pos, R, 1, near, gaps, 0.31)
+
+    result = probe()
+    assert result["status"] == "tracked" and result["samples"] == 4
+    assert result["initial_opposition"] == pytest.approx(1)
+    assert result["peak_tangent_mm"] == pytest.approx(2.6)
+    assert result["sides"][1]["missed"] == 1
+    assert result["sides"][1]["peak_normal_mm"] == pytest.approx(9)
+    assert result["sides"][1]["peak_tangent_mm"] == pytest.approx(0)
+    assert probe([0, 0.25])["status"] == "ambiguous_initial_normal"
+    assert probe([0.1, 0.25])["status"] == "unverified_anchor"
+    near[1, 1] = False
+    assert probe()["status"] == "missing_initial_pair"
+
+
+def test_pad_anchor_disjoint_skew_edges():
+    from harness4d.check import _pad_anchor
+
+    f = np.asarray([[0, 1, 2]])
+    a = np.asarray([[-4, 0, 0.2], [4, 0, 0.2], [0, 1, 2.0]])
+    b = np.asarray([[0, -4, 0.0], [0, 4, 0.0], [1, 0, -2.0]])
+    d, x, y = _pad_anchor(a, f, b, f, 0.31)
+    assert d == pytest.approx(0.2)
+    assert np.allclose(x, [0, 0, 0.2]) and np.allclose(y, [0, 0, 0])
+    assert _pad_anchor(a + 2, f, b, f, 0.31) is None
+
+
 def test_frozen_motion_reports_path_cost_even_if_new_target_is_followed():
     from harness4d.check import compare_payload_motion, run_check4d
 
