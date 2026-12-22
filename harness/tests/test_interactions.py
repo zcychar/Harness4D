@@ -757,9 +757,30 @@ def test_unlabelled_links_need_unique_pair_and_temporal_evidence():
     assert len(ns["_component_links"](xyz, faces)) == 2
     assert ns["_component_links"](xyz * [1, 0.01, 1], faces) is None
     target = [[1, 0.4, 0.5, [0.0, 0.0, 0.0]], [2, 0.2, None, [0.0, 0.0, 1.0]], [3, 1.0, 1.0, [0.0, 0.0, 2.0]]]
-    history = dict(tool=dict(valid=True, openings_mm=[10.0, 9.0, 9.0], targets=dict(load=target)))
+    history = dict(
+        tool=dict(valid=True, openings_mm=[10.0, 9.0, 9.0, 9.0, 12.0], internal=[1, 2, 5], targets=dict(load=target))
+    )
     summary = ns["_link_evidence"](history)[0]
     assert summary["crossing"] == 1 and summary["bilateral_near"] == 2
+    assert summary["internal"] == dict(observed=5, crossing=3, windows=[[1, 2], [5, 5]])
+    history["tool"]["valid"] = False
+    assert ns["_link_evidence"](history) == []
+    history["tool"].update(valid=True, internal=[])
+    assert ns["_link_evidence"](history)[0]["internal"]["windows"] == []
+    raw = dict(
+        events=[],
+        samples=5,
+        crossings=0,
+        contacts=[],
+        probes=[],
+        substeps=1,
+        start=1,
+        linked_surfaces=[summary, dict(summary, target="second")],
+    )
+    info = summarize_interactions(raw)
+    assert info["crossings"] == 0
+    md = check.format_check4d_report_md(dict(interaction=info), "1" * 64)
+    assert md.count("Between links of") == 1 and "3/5 native frames" in md
     history["tool"]["targets"]["nearby"] = [[i, 0.5, 6.0, p] for i, _, _, p in target]
     assert len(ns["_link_evidence"](history)) == 1
     target[2][-1] = target[1][-1]

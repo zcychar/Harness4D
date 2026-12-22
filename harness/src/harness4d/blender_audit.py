@@ -2284,6 +2284,8 @@ def _observe_links(routers, history, meshes, group, units, frame):
             continue
         pads = [_Surface.fragment(tool.xyz, *link) for link in links]
         rec = history[name]
+        if pads[0].intersects(pads[1]):
+            rec["internal"].append(int(frame))
         rec["openings_mm"].append(float(np.linalg.norm(pads[0].center - pads[1].center) * units * 1000))
         for target, body in meshes.items():
             if group[name] == group[target]:
@@ -2311,6 +2313,15 @@ def _link_evidence(history):
         if not rec["valid"] or not rec["openings_mm"]:
             continue
         span = float(np.ptp(rec["openings_mm"]))
+        # The tool can intersect itself before it even approaches any moving target.
+        internal = np.asarray(rec["internal"], dtype=int)
+        self_check = dict(
+            observed=len(rec["openings_mm"]),
+            crossing=len(internal),
+            windows=[
+                [int(s[0]), int(s[-1])] for s in np.split(internal, 1 + np.flatnonzero(np.diff(internal) > 1)) if s.size
+            ],
+        )
         for target, obs in rec["targets"].items():
             if len(obs) < 3:
                 continue
@@ -2330,6 +2341,7 @@ def _link_evidence(history):
                     tool=name,
                     target=target,
                     aperture_range_mm=span,
+                    internal=self_check,
                     moving_intervals=moves,
                     bilateral_near=near,
                     crossing=int((~joint).sum()),
@@ -2398,7 +2410,7 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
                 parts = _component_links(obj.xyz, obj.faces)
                 if parts is not None:
                     routers[n] = (parts, len(obj.xyz), obj.faces)
-                    history[n] = dict(valid=True, openings_mm=[], targets={})
+                    history[n] = dict(valid=True, openings_mm=[], targets={}, internal=[])
         if routers and j % substeps == 0:
             _observe_links(routers, history, meshes, group, units, start + j // substeps)
         if j % substeps or not grips:
@@ -2488,6 +2500,7 @@ def _replay(scene, contract, out_dir, substeps, propose, clock, sweep):
         topology_changes=ccd.unknown if ccd else [],
         events=events,
         linked_surfaces=_link_evidence(history),
+        invalid_links=[name for name, rec in history.items() if not rec["valid"]],
         windows=pending,
         contacts=gaps,
         probes=tests,

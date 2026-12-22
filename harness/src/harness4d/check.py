@@ -364,7 +364,19 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
             )
         else:
             lines.append("- No continuous sweep backend. Sampled results only.")
+        if info.get("invalid_links"):
+            lines.append(f"- Internal links unresolved after topology changes: {info['invalid_links'][:5]}.")
+        shown = set()
         for item in info.get("linked_surfaces", [])[:5]:
+            tool = item["tool"]
+            inside = item.get("internal")
+            if inside and tool not in shown:
+                lines.append(
+                    f"- Between links of `{tool}`: {inside['crossing']}/{inside['observed']} native frames "
+                    f"with intersecting surfaces. Windows: {inside['windows'][:4]}. "
+                    "Reported separately from crossings between objects."
+                )
+                shown.add(tool)
             lines.append(
                 f"- Possible link pair inside one mesh `{item['tool']}` near `{item['target']}`: "
                 f"{item['bilateral_near']}/{item['observed']} near on both sides without surface crossing, "
@@ -873,6 +885,7 @@ def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:
         first_events=data["events"][:3],
         pair_history=_pair_history(data),
         linked_surfaces=data.get("linked_surfaces", []),
+        invalid_links=data.get("invalid_links", []),
         substeps=data["substeps"],
         start=data["start"],
         paired=sum(row[3] for row in contacts),
