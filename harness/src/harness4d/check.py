@@ -886,12 +886,19 @@ def prepare_contact_geometry(
     blender_bin: str | None = None,
     timeout: float = 180.0,
     layout_from: dict[str, Any] | None = None,
+    approach_from: dict[str, Any] | None = None,
+    align_faces: bool = False,
 ) -> dict[str, Any]:
     """Prepare an isolated candidate for seam repair or support-aware rigid placement.
 
     Pass a matching run_interaction_pass() record to propose bounded rigid placements
     instead of shell conditioning. Re-run run_check4d() with the frozen contract and
     reject a new collision or support loss before accepting any placement.
+    With approach_from provide the matching static hold report and the same roles and
+    windows. Only the gripper is keyed. Optionally align opposed planar contact faces.
+    Both the resulting approach and the moving hold need a separate free-body replay.
+    The alignment assumes the two 0.15 mm collision margins used by the hold probe.
+
     A conditioned shell still needs an independent volume and motion audit. In particular,
     welding a seam does not establish that the whole scene is free from intersections.
     """
@@ -908,6 +915,25 @@ def prepare_contact_geometry(
     root.mkdir(exist_ok=True, parents=True)
     sha = hashlib.sha256(path.read_bytes()).hexdigest()
     settings: dict[str, Any] = {"groups": contract["groups"]}
+    if align_faces and approach_from is None:
+        raise ValueError("Face alignment needs a grip report")
+    if approach_from is not None:
+        if layout_from is not None:
+            raise ValueError("Separate geometry proposals")
+        if approach_from.get("blend_sha256") != sha:
+            raise ValueError("Stale approach observations")
+        windows = approach_from["windows"]
+        grips = contract.get("grasps", [])
+        if not grips or len(grips) != len(windows) or contract.get("windows") != windows:
+            raise ValueError("Expected audited grasp windows")
+        groups = {n: i for i, g in enumerate(contract["groups"]) for n in g}
+        for (obj, a, b), times in zip(grips, windows, strict=True):
+            if len({obj, a, b}) != 3 or not {obj, a, b}.issubset(groups) or groups[obj] in (groups[a], groups[b]):
+                raise ValueError("Expected separate payload and contact pair")
+            if any(type(t) is not int for t in times) or times != sorted(set(times)):
+                raise ValueError("Invalid grasp windows")
+        held = [p["grasp"] for p in approach_from["probes"] if p["held"]]
+        settings.update(grasps=grips, windows=windows, held=held, align=align_faces)
     if layout_from is not None:
         if layout_from.get("blend_sha256") != sha:
             raise ValueError("Stale layout observations")
@@ -945,7 +971,7 @@ def prepare_contact_geometry(
         if not any(r["changed"] for r in records.values()):
             shutil.copyfile(path, work / "result.blend")
         result = dict(
-            operation="layout" if layout_from is not None else "shell",
+            operation="approach" if approach_from is not None else ("layout" if layout_from is not None else "shell"),
             parent_sha256=sha,
             records=records,
             blend_sha256=hashlib.sha256((work / "result.blend").read_bytes()).hexdigest(),

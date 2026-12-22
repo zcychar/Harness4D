@@ -198,3 +198,49 @@ def test_annular_geometry_and_stress_gate():
     assert ns["_choose_rim"]([option]) is None
     passes = dict(option, narrower=ok)
     assert ns["_choose_rim"]([option, passes]) is passes
+
+
+def test_approach_needs_matching_scene_times_and_roles(tmp_path):
+    import hashlib
+
+    from harness4d.check import prepare_contact_geometry
+
+    path = tmp_path / "base.blend"
+    path.write_bytes(b"scene")
+    dst = tmp_path / "child"
+    contract = dict(groups=[["b"], ["p", "q"]], grasps=[["b", "p", "q"]], windows=[[3, 4, 5]])
+    report = dict(blend_sha256="bad", windows=[[3, 4]])
+    with pytest.raises(ValueError, match="Stale"):
+        prepare_contact_geometry(path, dst, contract, approach_from=report)
+    report["blend_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="audited grasp"):
+        prepare_contact_geometry(path, dst, contract, approach_from=report)
+    report["windows"] = contract["windows"]
+    with pytest.raises(ValueError, match="separate payload"):
+        prepare_contact_geometry(path, dst, dict(contract, grasps=[["p", "b", "q"]]), approach_from=report)
+    with pytest.raises(ValueError, match="grip report"):
+        prepare_contact_geometry(path, dst, contract, align_faces=True)
+    assert not (dst / "result.blend").exists()
+
+
+def test_opening_precedes_retraction():
+    import ast
+    from pathlib import Path
+
+    import harness4d.check as check
+
+    f = Path(check.__file__).with_name("blender_audit.py")
+    tree = ast.parse(f.read_text())
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_approach_phase"]
+    ns = {}
+    exec(compile(tree, str(f), "exec"), ns)
+    fn = ns["_approach_phase"]
+    assert fn(0.0) == (0, 0, 1)
+    assert fn(0.20) == (1, 0, 1)
+    assert fn(1.0) == (1, 1, 0)
+    for t in np.linspace(0, 0.8, 1001):
+        opened, raised, blend = fn(t)
+        if raised > 0:
+            assert opened == 1
+        if blend < 1:
+            assert raised == 1

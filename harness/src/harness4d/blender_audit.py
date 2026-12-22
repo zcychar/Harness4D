@@ -1392,6 +1392,15 @@ def _move_links(scene, contract, records):
             )
             changes.setdefault(n, {})[f] = basis
         summary["frames"] += 1
+    _bake_basis_tracks(scene, changes)
+    return report
+
+
+def _bake_basis_tracks(scene, changes):
+    if not changes:
+        scene.frame_set(scene.frame_start)
+        return
+    lo, hi = scene.frame_start, scene.frame_end
     # Sample before writing to preserve original poses outside all contact windows.
     tracks = {n: [] for n in changes}
     for f in range(lo, hi + 1):
@@ -1417,7 +1426,6 @@ def _move_links(scene, contract, records):
             obj.keyframe_insert(data_path="location", frame=f)
             obj.keyframe_insert(data_path="rotation_quaternion", frame=f)
     scene.frame_set(lo)
-    return report
 
 
 def _moving_probe(scene, graph, grasp, window, units):
@@ -1990,12 +1998,165 @@ def _fixed_layout(scene, groups, persistent):
     return report
 
 
+def _approach_phase(seconds):
+    """Open in place before retracting. Run in reverse when descending."""
+
+    def ramp(t):
+        t = min(1.0, max(0.0, t))
+        return t**3 * (10 + t * (-15 + 6 * t))
+
+    return ramp((seconds - 0.080) / 0.11), ramp((seconds - 0.205) / 0.175), 1 - ramp((seconds - 0.38) / 0.20)
+
+
+def _seating_normal(surface, direction, up, low):
+    tri = surface.xyz[np.asarray(surface.faces)]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    area = np.linalg.norm(n, axis=1)
+    potential = ((n @ direction) > 0.985 * area) & ((tri @ up).min(1) <= low)
+    if not potential.any():
+        raise ValueError("No parallel contact face")
+    return _unit(n[np.argmax(np.where(potential, area, 0.0))])
+
+
+def _align_link_faces(body, pads, sides, pin, up, close, group, scale):
+    """Plan limited, opposed adjustments. The gap is inside the combined 0.30 mm margins."""
+    poses = {n: np.eye(4) for n in group}
+    top = (body.xyz @ up).max()
+    height = np.ptp(body.xyz @ up)
+    dz = top - 0.62 * height - min((p.xyz @ up).min() for p in pads)
+    if abs(dz) > 0.65 * height:
+        raise ValueError("Pin shift outside stroke")
+    normals = []
+    for pad, sign, link in zip(pads, (-1, 1), sides, strict=True):
+        normal = _seating_normal(body, sign * close, up, top)
+        normals.append(normal)
+        inner = _seating_normal(pad, -normal, up, top)
+        axis = np.cross(inner, -normal)
+        si = np.linalg.norm(axis)
+        rot = np.eye(3) if si < 1e-7 else _turn(axis / si, np.arcsin(si))
+        xyz = (pad.xyz - pin) @ rot.T + pin
+        off = up * dz
+        spacing = ((xyz + off) @ normal).min() - (body.xyz @ normal).max()
+        delta = 0.25 / scale - spacing
+        if abs(delta) > 0.08 * np.ptp(body.xyz @ close):
+            raise ValueError("Axle displacement outside fit tolerance")
+        for name in link:
+            poses[name] = _rigid(rot, pin, off + normal * delta)
+    if normals[0] @ normals[1] > -0.998:
+        raise ValueError("Payload does not present opposing faces")
+    for n in set(group) - set(sum(sides, [])):
+        poses[n][:3, 3] = up * dz
+    return poses
+
+
+def _approach_path(scene, graph, group, grip, start, end, align):
+    """Construct a pre-contact and release trajectory without changing the payload."""
+    body, left, right = grip
+    scene.frame_set(start)
+    parts = {n: _Surface(scene.objects[n], graph) for n in group}
+    pads = [parts[left], parts[right]]
+    obj = scene.objects[body]
+    surface = _Surface(obj, graph)
+    if min(p.size for p in pads) < surface.size:
+        raise ValueError("Short or separate inserts require their own linkage")
+    up = _unit(-np.array(scene.gravity))
+    _, axis, close, sides, key = _hinge_model(parts, (left, right), up)
+    pin = parts[key].center
+    fps = scene.render.fps / scene.render.fps_base
+    scale = 1000 * scene.unit_settings.scale_length
+    poses = {n: np.eye(4) for n in group}
+    if align:
+        poses = _align_link_faces(surface, pads, sides, pin, up, close, group, scale)
+    width = np.ptp(surface.xyz @ close)
+    length = (pin + poses[key][:3, 3] - surface.center) @ up
+    if width < 1e-8 or length <= 0.5 * width:
+        raise ValueError("Insufficient lever stroke")
+    high = (surface.xyz @ up).max()
+    depth = high - min((p.xyz @ up).min() for p in pads) - poses[key][:3, 3] @ up
+    lift = max(0.35 * width, depth + 0.22 * width)
+    inverse = np.linalg.inv(np.asarray(obj.matrix_world))
+    base = {n: poses[n] @ np.array(scene.objects[n].matrix_world) for n in group}
+    pin = pin + poses[key][:3, 3]
+    tracks = {}
+    margin = round(0.58 * fps)
+    for f in range(max(scene.frame_start, start - margin), min(scene.frame_end, end + margin) + 1):
+        step = max(0, start - f, f - end)
+        opened, raised, blend = _approach_phase(step / fps)
+        if blend <= 0:
+            continue
+        scene.frame_set(f)
+        relative = np.asarray(obj.matrix_world) @ inverse
+        rot = relative[:3, :3]
+        if not np.allclose(rot.T @ rot, np.eye(3), atol=0.0003) or np.linalg.det(rot) < 0:
+            raise ValueError("Nonrigid track")
+        shift = up * (lift * raised)
+        moves = {n: _rigid(np.eye(3), pin, shift) for n in group}
+        for side, link in zip((-1, 1), sides, strict=True):
+            angle = -side * np.arctan2(opened * 0.095 * width, length)
+            for n in link:
+                moves[n] = _rigid(_turn(axis, angle), pin, shift)
+        row = {}
+        for n in group:
+            tool = scene.objects[n]
+            if tool.constraints or tool.parent_type != "OBJECT" or (tool.parent and tool.parent.name in group):
+                raise ValueError("Unsupported constrained or nested actuator")
+            target = relative @ moves[n] @ base[n]
+            m = tool.matrix_world.lerp(mathutils.Matrix(target), blend)
+            if tool.parent:
+                m = (tool.parent.matrix_world @ tool.matrix_parent_inverse).inverted() @ m
+            row[n] = m
+        tracks[f] = step, row
+    info = dict(start=start, end=end, pin=key, lift_mm=float(lift * scale), reach_mm=float(length * scale))
+    return tracks, info
+
+
+def _stage_grip(scene, spec):
+    graph = bpy.context.evaluated_depsgraph_get()
+    records = {}
+    schedule = {}
+    for i, (grip, windows) in enumerate(zip(spec["grasps"], spec["windows"], strict=True)):
+        row = {"changed": False, "spans": [], "rejected": []}
+        records[str(i)] = row
+        if not windows or i not in spec["held"]:
+            row["rejected"].append("No verified static pinch")
+            continue
+        group = next(g for g in spec["groups"] if grip[1] in g)
+        if grip[2] not in group:
+            row["rejected"].append("Separate actuators")
+            continue
+        for w in np.split(windows, np.flatnonzero(np.diff(windows) > 1) + 1):
+            if len(w) < 3:
+                row["rejected"].append("Insufficient contact window")
+                continue
+            try:
+                track, meta = _approach_path(scene, graph, group, grip, int(w[0]), int(w[-1]), spec["align"])
+            except ValueError as exc:
+                row["rejected"].append(str(exc))
+                continue
+            if any(step == 0 and schedule.get((group[0], f), (1,))[0] == 0 for f, (step, _) in track.items()):
+                raise ValueError("Conflicting contact assignments")
+            for f, pair in track.items():
+                key = group[0], f
+                if key not in schedule or pair[0] < schedule[key][0]:
+                    schedule[key] = pair
+            row["changed"] = True
+            row["spans"].append(meta)
+    changes = {}
+    for (_, f), (_, values) in schedule.items():
+        for n, m in values.items():
+            changes.setdefault(n, {})[f] = m
+    _bake_basis_tracks(scene, changes)
+    return records
+
+
 def _prepare_geometry(request):
     scene = bpy.context.scene
     scene.frame_set(scene.frame_start)
     graph = bpy.context.evaluated_depsgraph_get()
     data = json.loads(request.read_text())
-    if "persistent" in data:
+    if "held" in data:
+        records = _stage_grip(scene, data)
+    elif "persistent" in data:
         changes = _fixed_layout(scene, data["groups"], data["persistent"])
         records = {str(i): v for i, v in enumerate(changes)}
     else:
