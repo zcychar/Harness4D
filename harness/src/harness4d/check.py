@@ -485,6 +485,17 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                 lines.append(f"  - Frame {event['frame']} with mesh pairs {event['pairs'][:5]}.")
             for event in review["between"]:
                 lines.append(f"  - Between frames only, inspect {event['frame']:.4f} with {event['pair']}.")
+        view = info.get("contact_view")
+        if view:
+            lines.append(
+                f"- Four-view recheck at frame {view['frame']:.4f}, A `{view['pair'][0]}`, B `{view['pair'][1]}`. "
+                + (
+                    "Purple marks projected overlap only. Red segments follow intersecting surfaces. "
+                    "Use the side and rear views to localize the contact before editing the path."
+                    if view["available"]
+                    else "Recheck unavailable. Inspect the original scene before editing."
+                )
+            )
         sweep = info.get("swept")
         if sweep:
             lines.append(
@@ -915,6 +926,8 @@ def run_check4d(
                 frozen["animation_passed"] = frozen["passed"]
                 frozen["passed"] &= all(trial["passed"] is True for trial in frozen["replays"].values())
         raw_check["interaction"] = info
+        if not effective_no_render and raw_check.get("has_camera"):
+            _attach_contact_views(raw_check, replay, b_path, o_dir, paths.blender_bin, effective_timeout)
         if (
             (info.get("swept") and (info["swept"]["flagged"] or info["swept"]["unknown"]))
             or info["crossings"]
@@ -1537,6 +1550,205 @@ def contact_review_frames(replay, sampled_frames, *, budget=8):
     return dict(
         unseen=missing, remaining=len(todo), suggestions=proposed, between_count=len(between), between=between[:budget]
     )
+
+
+def _contact_lines(a, b):
+    """Noncoplanar triangle intersection segments. Omit grazes and ambiguous coincident planes."""
+    if not len(a):
+        return np.empty((0, 2, 3))
+    # Translate and scale each pair before comparing its planes.
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    origin = a[:, :1]
+    a, b = a - origin, b - origin
+    scale = np.maximum(abs(a).max((1, 2)), abs(b).max((1, 2)))[:, None, None]
+    a, b = (m / np.maximum(scale, 1e-15) for m in (a, b))
+
+    def plane(x):
+        v = np.cross(x[:, 1] - x[:, 0], x[:, 2] - x[:, 0])
+        return v / np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-15)
+
+    na, nb = plane(a), plane(b)
+    line = np.cross(na, nb)
+    norm = np.linalg.norm(line, axis=1)
+    line /= np.maximum(norm[:, None], 1e-15)
+
+    def interval(points, base, normal):
+        d = ((points - base) * normal[:, None]).sum(-1)
+        e = np.roll(d, -1, axis=1)
+        valid = (d * e <= 0) & (abs(d - e) > 1e-12)
+        weight = d / np.where(valid, d - e, 1.0)
+        cuts = points + weight[..., None] * (np.roll(points, -1, axis=1) - points)
+        z = (cuts * line[:, None]).sum(-1)
+        lo = np.where(valid, z, np.inf).min(1)
+        hi = np.where(valid, z, -np.inf).max(1)
+        anchor = cuts[np.arange(len(cuts)), valid.argmax(axis=1)]
+        return lo, hi, anchor
+
+    p, q, anchor = interval(a, b[:, :1], nb)
+    r, s, _ = interval(b, a[:, :1], na)
+    lo, hi = np.maximum(p, r), np.minimum(q, s)
+    good = (hi - lo > 1e-10) & (norm > 1e-8)
+    lower = anchor[good] - ((anchor * line).sum(1)[good, None] - lo[good, None]) * line[good]
+    upper = lower + (hi - lo)[good, None] * line[good]
+    return origin[good] + scale[good] * np.stack([lower, upper], axis=1)
+
+
+def _contact_views(arrays, event):
+    """Draw a scene-camera mask and three orthographic inspections of the same geometry."""
+    x, y = arrays["a"], arrays["b"]
+    ab, bb = arrays["fa"], arrays["fb"]
+    hits = arrays["hits"]
+    lines = _contact_lines(x[ab[hits[:, 0]]], y[bb[hits[:, 1]]])
+    points = np.vstack((x, y, lines.reshape(-1, 3)))
+    aspect = float(arrays["aspect"])
+    # Fit the whole camera frame. Never project vertices behind its near plane.
+    clip = points @ arrays["camera"][:, :3].T + arrays["camera"][:, 3]
+    if not (
+        np.isfinite(clip).all()
+        and (clip[:, 3] > 0).all()
+        and (abs(clip[:, 2]) <= clip[:, 3]).all()
+        and 0.05 < aspect < 20
+    ):
+        raise ValueError("Unsupported camera depth or aspect")
+    ndc = clip[:, :2] / clip[:, 3:]
+    if abs(ndc).max() > 1000:
+        raise ValueError("Unbounded projection")
+    width, height = 388, 236
+    dims = np.rint(np.minimum(width / aspect, height) * np.array([aspect, 1])).astype(int)
+    cam = ((ndc * [1, -1] + 1) * 0.5) * dims
+    # Auxiliary views share world up, target and pixel scale. At the pole use camera right.
+    up = np.array([0.0, 0.0, 1.0])
+    front = np.asarray(arrays["axes"][:, 2], dtype=float).copy()
+    front[2] = 0
+    if np.linalg.norm(front) < 1e-7:
+        front = np.cross(arrays["axes"][:, 0], up)
+    if not np.isfinite(front).all() or np.linalg.norm(front) < 1e-7:
+        raise ValueError("Degenerate camera frame")
+    front /= np.linalg.norm(front)
+    right = np.cross(up, front)
+    views = [np.stack([-front, -up], 1), np.stack([-right, -up], 1), np.stack([right, (front - up) / np.sqrt(2)], 1)]
+    common = points - (points.min(0) + points.max(0)) * 0.5
+    ortho = [common @ view for view in views]
+    zoom = 0.44 / max(1e-12, max((abs(z) / [width, height]).max() for z in ortho))
+    palette = np.array([[244, 247, 249], [29, 118, 168], [234, 166, 61], [107, 81, 147]], np.uint8)
+    sheet = Image.new("RGB", (832, 648), "white")
+    draw = ImageDraw.Draw(sheet)
+
+    def label(xx, yy, text, sz=15):
+        draw.text((xx, yy), text, fill=(27, 46, 64), font_size=sz)
+
+    label(18, 10, f"Frame {event['frame']:0.4f}".rstrip("0").rstrip(".") + "  /  Surface check", 19)
+    for j, obj in enumerate(event["pair"]):
+        ox = 350 + 234 * j
+        draw.rectangle([ox, 15, ox + 12, 27], fill=tuple(palette[j + 1]))
+        name = " ".join(obj.encode("ascii", "ignore").decode().split())
+        label(ox + 21, 11, ("A  " if j == 0 else "B  ") + (name[:17] + "..." if len(name) > 20 else name), 15)
+    panels = [cam] + [p * zoom + [width / 2, height / 2] for p in ortho]
+    for i, (title, xy) in enumerate(zip(("Scene camera", "Side", "Rear", "High"), panels, strict=True)):
+        w, h = dims if i == 0 else (width, height)
+        px, py = 18 + 404 * (i % 2), 44 + 276 * (i // 2)
+        label(px, py, title, 16)
+        masks = np.zeros((2, h, w), np.uint8)
+        coords = np.rint(xy).astype(np.int32)
+        for j, tri in enumerate([ab, bb + len(x)]):
+            for patch in coords[tri]:
+                cv2.fillConvexPoly(masks[j], patch, 1 << j)
+        tile = palette[masks.sum(0)]
+        if len(lines):
+            cv2.polylines(tile, coords[len(x) + len(y) :].reshape(-1, 2, 2), False, (205, 37, 52), 2, cv2.LINE_AA)
+        sheet.paste(Image.fromarray(tile), (int(px + (width - w) // 2), int(py + 25 + (height - h) // 2)))
+    label(
+        18,
+        609,
+        "Purple shows overlap in projection only. "
+        + ("Red traces 3D surface intersections." if len(lines) else "No transverse segment resolved.")
+        + "   Volume is not measured here.",
+    )
+    return sheet, len(lines)
+
+
+def _review_witness(info, replay):
+    """Prioritize a missed episode. Fall back to an observed tick, never a rounded pose."""
+    review = info["review_times"]
+    if review.get("suggestions"):
+        missed = review["suggestions"][0]
+        # Use the longest continuous episode at this tick. Global prevalence can
+        # favor a recurring short graze over the sustained contact being reviewed.
+        tick = (missed["frame"] - replay["start"]) * replay["substeps"]
+        pairs = {t: {tuple(sorted(p)) for p in names} for t, names in replay["events"]}
+
+        def duration(pair):
+            start = stop = tick
+            while tuple(pair) in pairs.get(start - 1, ()):
+                start -= 1
+            while tuple(pair) in pairs.get(stop + 1, ()):
+                stop += 1
+            return stop - start + 1
+
+        return dict(frame=missed["frame"], pair=max(missed["pairs"], key=duration), source="missed")
+    if review.get("between"):
+        event = review["between"][0]
+        return dict(frame=event["frame"], pair=event["pair"], source="subframe")
+    for event in info.get("pad_intersections", []):
+        if event["ticks"]:
+            ticks = event["ticks"]
+            return dict(
+                frame=info["start"] + ticks[len(ticks) // 2] / info["substeps"], pair=event["pair"], source="pads"
+            )
+    if info["pair_history"]:
+        pair = info["pair_history"][0]
+        a, b = pair["longest_frames"]
+        n = info["substeps"]
+        frame = (math.ceil(a) + math.floor(b)) // 2 if math.ceil(a) <= b else a + round((b - a) * n) // 2 / n
+        return dict(frame=frame, pair=pair["pair"], source="confirmed")
+    return None
+
+
+def _attach_contact_views(record, replay, blend, out, exe, timeout):
+    """Re-open the immutable scene at one tick, independently of the physics scratch world."""
+    info = record["interaction"]
+    info.pop("contact_view", None)
+    record.pop("contact_sheet_path", None)
+    event = _review_witness(info, replay)
+    if event is None:
+        return
+    # The result is optional. Failed rechecks must never reuse a previous picture.
+    info["contact_view"] = dict(event, available=False)
+    with tempfile.TemporaryDirectory(dir=out) as work:
+        path = Path(work).resolve()
+        request = path / "view.json"
+        request.write_text(json.dumps(event, allow_nan=False))
+        cmd = [
+            exe,
+            "--background",
+            "--threads",
+            "1",
+            "--factory-startup",
+            "--disable-autoexec",
+            "--python-exit-code",
+            "2",
+            str(blend.resolve()),
+            "--python",
+            str(Path(__file__).with_name("blender_audit.py")),
+            "--",
+            "--contact-request",
+            str(request),
+        ]
+        try:
+            subprocess.run(cmd, env=build_headless_blender_env(exe), timeout=timeout, check=True, capture_output=True)
+            with np.load(path / "pair.npz", allow_pickle=False) as data:
+                panel, count = _contact_views(dict(data), event)
+            panel.save(path / "pair.png")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            info["contact_view"]["error"] = type(error).__name__
+            return
+        finally:
+            if hashlib.sha256(blend.read_bytes()).hexdigest() != record["blend_sha256"]:
+                raise RuntimeError("Scene changed during contact review")
+        target = out / "review_contact.png"
+        (path / "pair.png").replace(target)
+        record["contact_sheet_path"] = str(target)
+        info["contact_view"].update(available=True, segments=count)
 
 
 def summarize_interactions(data: dict[str, Any]) -> dict[str, Any]:

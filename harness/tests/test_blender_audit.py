@@ -124,6 +124,12 @@ def test_minimal_check_samples_end_to_end(tmp_path: Path) -> None:
 
     pen = run_check4d(blends_dir / "penetrating.blend", tmp_path / "out_pen", no_render=True)
     assert any(e["kind"] == "SURFACE_PENETRATION" for e in pen["exceptions"])
+    assert "contact_sheet_path" not in pen
+    from harness4d.check import _attach_contact_views
+
+    _attach_contact_views(pen, {}, blends_dir / "penetrating.blend", tmp_path / "out_pen", PATHS.blender_bin, 60)
+    assert pen["interaction"]["contact_view"]["available"]
+    assert Path(pen["contact_sheet_path"]).is_file()
 
     cont = run_check4d(blends_dir / "contained.blend", tmp_path / "out_cont", no_render=True)
     assert any(e["kind"] == "SOLID_CONTAINMENT" for e in cont["exceptions"])

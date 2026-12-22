@@ -5236,10 +5236,43 @@ def _grip_phase(request, phase):
         raise ValueError("Unknown grip operation")
 
 
+def _contact_view(scene, request):
+    """Export the two evaluated surfaces only if their reported crossing recurs."""
+    event = json.loads(request.read_text())
+    frame = event["frame"]
+    scene.frame_set(math.floor(frame), subframe=frame % 1)
+    graph = bpy.context.evaluated_depsgraph_get()
+    camera = scene.camera.evaluated_get(graph)
+    if camera.data.type not in {"PERSP", "ORTHO"} or scene.render.use_border:
+        raise ValueError("No supported full-frame camera")
+    a, b = [_Surface(scene.objects[name], graph) for name in event["pair"]]
+    hits = a.tree().overlap(b.tree())
+    if not hits or len(hits) > 100000:
+        raise ValueError("No reproducible or bounded surface witness")
+    render = scene.render
+    w, h = render.resolution_x, render.resolution_y
+    sx, sy = render.pixel_aspect_x, render.pixel_aspect_y
+    pose = camera.matrix_world.normalized()
+    projection = camera.calc_matrix_camera(graph, x=w, y=h, scale_x=sx, scale_y=sy)
+    np.savez(
+        request.parent / "pair.npz",
+        a=a.xyz,
+        fa=a.faces,
+        b=b.xyz,
+        fb=b.faces,
+        hits=hits,
+        camera=np.asarray(projection @ pose.inverted()),
+        axes=np.asarray(pose)[:3, :3],
+        aspect=w * sx / (h * sy),
+    )
+
+
 if __name__ == "__main__":
     cli = _parse_cli_args()
     request = cli.get("interaction-request")
-    if cli.get("pickup-request"):
+    if cli.get("contact-request"):
+        _contact_view(bpy.context.scene, Path(cli["contact-request"]))
+    elif cli.get("pickup-request"):
         path = Path(cli["pickup-request"])
         result = _pickup_replay(bpy.context.scene, json.loads(path.read_text()))
         (path.parent / "pickup.json").write_text(json.dumps(result, allow_nan=False))

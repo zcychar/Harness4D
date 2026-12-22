@@ -4,6 +4,79 @@ import pytest
 from harness4d.check import align_source_motion, run_interaction_pass, summarize_interactions
 
 
+def test_review_choice_follows_a_single_episode_and_preserves_fractional_time():
+    from harness4d.check import _review_witness, contact_review_frames
+
+    replay = dict(
+        substeps=4,
+        samples=9,
+        start=17,
+        events=[[0, [["a", "b"]]], [3, [["c", "b"]]], [4, [["a", "b"], ["c", "b"]]], [5, [["c", "b"]]]],
+    )
+    info = dict(review_times=contact_review_frames(replay, [17, 19]))
+    assert _review_witness(info, replay) == dict(frame=18, pair=["b", "c"], source="missed")
+    replay["events"].pop(2)
+    info["review_times"] = contact_review_frames(replay, [17, 19])
+    assert _review_witness(info, replay) == dict(frame=17.75, pair=["b", "c"], source="subframe")
+    empty = dict(review_times={}, pair_history=[], start=-1, substeps=4)
+    assert _review_witness(empty, {}) is None
+    empty["pad_intersections"] = [dict(pair=["x", "y"], ticks=[3])]
+    assert _review_witness(empty, {})["frame"] == -0.25
+
+
+def test_intersection_curves_require_shared_3d_points():
+    from harness4d.check import _contact_lines, _contact_views
+
+    a = np.array([[0.0, 0.0, 0.0], [0.8, 0.0, 0.0], [0.0, 0.8, 0.0]])
+    b = np.array([[0.15, -0.2, -0.4], [0.15, -0.2, 0.4], [0.15, 0.5, 0.0]])
+    f = np.array([[0, 1, 2]])
+    lines = _contact_lines(a[f], b[f])
+    assert len(lines) == 1
+    assert np.allclose(lines[0, :, 0], 0.15)
+    assert np.allclose(sorted(lines[0, :, 1]), [0.0, 0.5])
+    assert np.allclose(lines[0, :, 2], 0.0)
+    for c in (a, a + 0.05, b + [0, 1.0, 0.0], b + [0, 0, 0.5], b * 0.0):
+        assert len(_contact_lines(a[f], c[f])) == 0
+    arrays = dict(a=a, fa=f, b=b, fb=f, hits=np.array([[0, 0]]), axes=np.eye(3), camera=np.eye(4), aspect=1.5)
+    event = dict(frame=5.25, pair=["first", "second"])
+    panel, n = _contact_views(arrays, event)
+    assert n == 1
+    red = (np.asarray(panel) == [205, 37, 52]).all(axis=2)
+    assert all(red[y : y + 236, x : x + 388].any() for y in (69, 345) for x in (18, 422))
+    arrays["b"] = a + [0, 0, 0.5]
+    panel, n = _contact_views(arrays, event)
+    assert n == 0
+    assert not (np.asarray(panel) == [205, 37, 52]).all(axis=2).any()
+    assert (np.asarray(panel) == [107, 81, 147]).all(axis=2).any()
+    arrays["camera"][3, 3] = -1
+    with pytest.raises(ValueError, match="camera depth"):
+        _contact_views(arrays, event)
+
+
+def test_review_failure_does_not_reuse_previous_image_or_clear_a_scene_change(tmp_path, monkeypatch):
+    from harness4d import check
+
+    blend = tmp_path / "test.blend"
+    blend.write_bytes(b"scene")
+    old = tmp_path / "review_contact.png"
+    old.write_bytes(b"old")
+    info = dict(review_times={}, pair_history=[dict(pair=["a", "b"], longest_frames=[3, 4])], substeps=8)
+    record = dict(
+        interaction=info, blend_sha256=check.hashlib.sha256(b"scene").hexdigest(), contact_sheet_path=str(old)
+    )
+
+    def fail(*args, **kwargs):
+        raise check.subprocess.CalledProcessError(2, [])
+
+    monkeypatch.setattr(check.subprocess, "run", fail)
+    check._attach_contact_views(record, {}, blend, tmp_path, "blender", 1)
+    assert "contact_sheet_path" not in record
+    assert info["contact_view"]["available"] is False
+    blend.write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="Scene changed"):
+        check._attach_contact_views(record, {}, blend, tmp_path, "blender", 1)
+
+
 def test_contact_evidence_is_counted_once_per_instant_and_clock():
     from harness4d.check import format_check4d_report_md, group_coverage
 

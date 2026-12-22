@@ -399,9 +399,10 @@ def run_episode(
                                     "Restore those mesh names and grasp declarations before the next check."
                                 )
                             )
-                        sheet_p = Path(chk.get("review_sheet_path", ""))
-                        if sheet_p.is_file():
-                            feedback_parts.append(encode_image_file_part(sheet_p, max_side=max_side))
+                        for key in ("review_sheet_path", "contact_sheet_path"):
+                            sheet_p = Path(chk.get(key, ""))
+                            if sheet_p.is_file():
+                                feedback_parts.append(encode_image_file_part(sheet_p, max_side=max_side))
                         reviewed_blend_sha = blend_sha_now
                         if wants_done:
                             feedback_parts.append(
