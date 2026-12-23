@@ -30,6 +30,8 @@ Companion code for [*Harness4D: Closed-Loop 4D Perception, Physical Verification
 
 ## Quickstart
 
+**Research branch** · [Check a grasp against a frozen Blender scene](./CONTACT_REPLAY.md) with continuous collision checks, free-load tests and a motion budget.
+
 See [Quickstart](./QUICKSTART.md) for installation, offline verification, monocular video runs, and validation/gating commands.
 
 ---
