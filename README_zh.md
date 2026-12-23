@@ -22,6 +22,8 @@
 
 **物理验证实验分支** · [如何用原始 Blender 场景复核夹持](./CONTACT_REPLAY.md)。检查两帧之间的相交，取消负载的动画驱动，再对照原轨迹核实实际搬运与位移误差。拓扑改变导致不可比的片段会保留在分母中。
 
+**合作讨论** · [删掉物体的动画，夹爪还能把它带走吗？](./docs/grasp-research.zh.md) · [待办清单与实验设计](./docs/TODO.md)
+
 安装、离线验证、视频运行与校验/门控命令见 [QUICKSTART.md](./QUICKSTART.md)（详细文档见 [`harness/README.md`](./harness/README.md) 与 [`meta-harness/README.md`](./meta-harness/README.md)）。
 
 ## 开源协议

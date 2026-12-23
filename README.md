@@ -32,6 +32,8 @@ Companion code for [*Harness4D: Closed-Loop 4D Perception, Physical Verification
 
 **Research branch** · [Check a grasp against a frozen Blender scene](./CONTACT_REPLAY.md) with continuous collision checks, free-load tests and a motion budget.
 
+**Discussion in Chinese** · [Can the gripper carry the object after we remove its animation?](./docs/grasp-research.zh.md) · [Research tasks and proposed experiments](./docs/TODO.md)
+
 See [Quickstart](./QUICKSTART.md) for installation, offline verification, monocular video runs, and validation/gating commands.
 
 ---
