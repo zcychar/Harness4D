@@ -442,6 +442,13 @@ def format_check4d_report_md(raw_check: dict[str, Any], blend_sha256: str) -> st
                     frame = info["start"] + item["minimum_tick"] / info["substeps"]
                     lines.append(f"- {name}, lowest clearance {item['min_mm']:.3f} mm at frame {frame:.3f}.")
         if motion := info.get("frozen_motion"):
+            for name, reason in motion.get("unmatched", {}).items():
+                lines.append(
+                    f"- Cannot compare the original motion of `{name}`. Mesh topology changed or was unstable "
+                    f"({reason['parent_vertices']} to {reason['candidate_vertices']} vertices). "
+                    "Retain its requested intervals as unmeasured. Restore the reference mesh or verify "
+                    "independent material points before accepting this motion."
+                )
             lines.append(
                 f"- Frozen payload motion compared with {motion['parent_sha256']}. "
                 f"World and relative displacement limit {motion['limit_mm']:.3f} mm. "
@@ -914,7 +921,7 @@ def run_check4d(
         info = summarize_interactions(replay)
         info["review_times"] = contact_review_frames(replay, raw_check.get("sampled_frames", []))
         if motion_reference is not None:
-            info["frozen_motion"] = compare_payload_motion(motion_reference, replay, limit_mm=motion_budget_mm)
+            info["frozen_motion"] = _payload_motion_report(motion_reference, replay, limit_mm=motion_budget_mm)
         if contract.get("grasps"):
             # Replay the same windows as the subframe audit. No ground plane
             # is fabricated unless a support level is explicitly supplied.
@@ -986,6 +993,27 @@ def compare_payload_motion(parent: dict, candidate: dict, *, limit_mm: float) ->
     This is a guard against editing away a hard motion. The reference is an
     animation, not ground truth. Both traces must use the same vertex sampling.
     """
+    result = _payload_motion_report(parent, candidate, limit_mm=limit_mm)
+    if result["unmatched"]:
+        raise ValueError(f"Unmatched payload topology on {', '.join(result['unmatched'])}")
+    return result
+
+
+def _matching_payload(a: dict, b: dict) -> bool:
+    return (
+        a.get("stable") is True
+        and b.get("stable") is True
+        and type(a.get("vertices")) is int
+        and a["vertices"] >= 3
+        and type(b.get("vertices")) is int
+        and a["vertices"] == b["vertices"]
+        and bool(a.get("topology"))
+        and a["topology"] == b.get("topology")
+    )
+
+
+def _payload_motion_report(parent: dict, candidate: dict, *, limit_mm: float) -> dict:
+    """Keep all requested actors in the audit, even after a geometry edit."""
     if (
         isinstance(limit_mm, bool)
         or not isinstance(limit_mm, (int, float))
@@ -1015,20 +1043,15 @@ def compare_payload_motion(parent: dict, candidate: dict, *, limit_mm: float) ->
         if not names or set(data.get("payload_motion", {})) != names:
             raise ValueError("Missing payload trajectories")
     tracks = {}
+    unmatched = {}
     for name in sorted(names):
         a, b = (row["payload_motion"][name] for row in (parent, candidate))
-        if (
-            a.get("stable") is not True
-            or b.get("stable") is not True
-            or not a.get("topology")
-            or a.get("vertices", 0) < 3
-            or a["vertices"] != b.get("vertices")
-            or a["topology"] != b.get("topology")
-        ):
-            raise ValueError(f"Unmatched payload topology on {name}")
         x, y = (np.asarray(row.get("centers_mm"), float) for row in (a, b))
         if any(p.shape != (n, 3) or not np.isfinite(p).all() for p in (x, y)):
             raise ValueError(f"Incomplete motion trace on {name}")
+        if not _matching_payload(a, b):
+            unmatched[name] = dict(parent_vertices=a.get("vertices"), candidate_vertices=b.get("vertices"))
+            continue
         diff = y - x
         world = np.linalg.norm(diff, axis=1)
         relative = np.linalg.norm(diff - diff[0], axis=1)
@@ -1044,7 +1067,8 @@ def compare_payload_motion(parent: dict, candidate: dict, *, limit_mm: float) ->
         candidate_sha256=candidate["blend_sha256"],
         limit_mm=float(limit_mm),
         tracks=tracks,
-        passed=all(r["within_budget"] for r in tracks.values()),
+        unmatched=unmatched,
+        passed=not unmatched and all(r["within_budget"] for r in tracks.values()),
     )
 
 
@@ -1089,7 +1113,8 @@ def _requested_motion_spans(windows, mount):
 def _compare_free_motion(parent, candidate, report, limit_mm):
     """Compare measured centers to a validated parent on the intersection of the two sample grids.
 
-    Caller has already checked the scene clocks and payload topology with compare_payload_motion.
+    The caller has already checked the two scene clocks. A topology change
+    invalidates the corresponding displacement, even if the drive is exact.
     Bullet stores displacements from the initial payload center in units of 100 mm.
     A mounted replay prepends stationary solver steps, which occupy no source time.
     """
@@ -1161,6 +1186,8 @@ def _compare_free_motion(parent, candidate, report, limit_mm):
         # Allow the same 0.05 mm rigid-fit tolerance as the engine plus 1 micron for rounding.
         if np.linalg.norm(edited[ix] - edited[first] - reference[take], axis=1).max() > 0.051:
             raise ValueError("Replay targets differ from the measured scene")
+        if not _matching_payload(parent["payload_motion"][name], candidate["payload_motion"][name]):
+            continue
         # Keep both initial placement and any motion accumulated before lift.
         error = observed[take] - (original[ix] - original[first])
         world = np.linalg.norm(error + edited[first] - original[first], axis=1)
@@ -1185,7 +1212,7 @@ def _compare_free_motion(parent, candidate, report, limit_mm):
             )
         )
     within = sum(r["within_budget"] for r in rows)
-    missing = sorted(required - seen)
+    missing = sorted(required - {(r["grasp"], r["interval"]) for r in rows})
     complete = not (missing or unobserved) and bool(required)
     accepted = complete and within == len(rows) and all(r["driver_verified"] for r in rows)
     return dict(

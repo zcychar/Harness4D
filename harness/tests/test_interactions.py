@@ -1663,6 +1663,52 @@ def _free_example(settle=0):
 
 
 @pytest.mark.parametrize("settle", [0, 4])
+def test_topology_edit_remains_a_missing_free_measurement(settle):
+    from harness4d.check import _compare_free_motion, _payload_motion_report, compare_payload_motion
+
+    parent, child, replay = _free_example(settle)
+    child["payload_motion"]["payload"]["vertices"] = 6
+    with pytest.raises(ValueError, match="Unmatched payload topology"):
+        compare_payload_motion(parent, child, limit_mm=6.0)
+    animation = _payload_motion_report(parent, child, limit_mm=6.0)
+    assert not animation["passed"] and not animation["tracks"]
+    assert animation["unmatched"] == {"payload": {"parent_vertices": 3, "candidate_vertices": 6}}
+    result = _compare_free_motion(parent, child, replay, 6.0)
+    assert result["requested"] == 1 and result["missing"] == [[0, 0]]
+    assert not result["complete"] and result["passed"] is None and result["evaluated"] == 0
+    # A shape edit must not bypass the provenance and clock checks.
+    replay["records"][0]["first"] += 1
+    with pytest.raises(ValueError, match="Unaligned"):
+        _compare_free_motion(parent, child, replay, 6.0)
+
+
+def test_partial_topology_change_keeps_other_tracks_without_shrinking_the_denominator():
+    from copy import deepcopy
+
+    from harness4d.check import _compare_free_motion, _payload_motion_report
+
+    parent, child, replay = _free_example()
+    # The fixture intentionally shares role definitions between the replays.
+    roles = ["second", "left", "right"]
+    child["actor_groups"].append(["second"])
+    child["grasp_roles"].append(roles)
+    child["windows"].append([4, 5, 6])
+    for data in [parent, child]:
+        data["payload_motion"]["second"] = deepcopy(data["payload_motion"]["payload"])
+    child["payload_motion"]["second"]["topology"] = "other"
+    replay["records"].append(dict(deepcopy(replay["records"][0]), grasp=1, roles=roles))
+    report = _payload_motion_report(parent, child, limit_mm=6.0)
+    assert set(report["tracks"]) == {"payload"} and set(report["unmatched"]) == {"second"}
+    assert report["tracks"]["payload"]["within_budget"] and not report["passed"]
+    direct = _compare_free_motion(parent, child, replay, 6.0)
+    assert direct["requested"] == 2 and direct["missing"] == [[1, 0]]
+    assert direct["evaluated"] == direct["within"] == 1 and direct["passed"] is False
+    child["payload_motion"]["second"]["centers_mm"] = []
+    with pytest.raises(ValueError, match="Incomplete motion"):
+        _payload_motion_report(parent, child, limit_mm=6.0)
+
+
+@pytest.mark.parametrize("settle", [0, 4])
 def test_compare_free_motion_on_shared_clock(settle):
     from harness4d.check import _compare_free_motion, compare_payload_motion
 
